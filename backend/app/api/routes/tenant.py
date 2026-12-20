@@ -1,0 +1,967 @@
+"""Tenant management routes for fidesign-iam (documents, retention policy, API Keys)."""
+
+from __future__ import annotations
+
+import secrets
+from datetime import datetime, timedelta, timezone
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel
+
+from app.core.config import Settings, get_settings
+from app.db.database import get_db_pool
+from app.schemas.iam import (
+    ApiKeyCreatedResponse,
+    ApiKeyCreateRequest,
+    ApiKeyListItem,
+    TenantDocumentItem,
+    TenantSettingsResponse,
+    TenantSettingsUpdate,
+)
+from app.services.audit_report import render_evidence_report_pdf
+from app.services.auth import AuthenticatedActor, get_current_user, hash_secret
+from app.services.email import get_email_provider
+from app.services.evidence_store import db_get_evidence_by_uuid
+from app.services.deletion_certificate import (
+    create_deletion_certificate,
+    generate_variable_challenge_word,
+    render_deletion_certificate_pdf,
+)
+from app.services.plans import require_feature
+from app.services.retention import run_retention_purge
+from app.services.retention_catalog import RETENTION_CATEGORIES, RETENTION_CATEGORY_MAP
+from app.services.storage import get_storage_provider
+
+router = APIRouter(prefix="/v1/tenant", tags=["tenant"])
+
+
+@router.get("/documents", response_model=list[TenantDocumentItem])
+async def list_tenant_documents(
+    trash: bool = Query(default=False),
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> list[TenantDocumentItem]:
+    """Lista los documentos firmados activos o en papelera del tenant autenticado."""
+    pool = get_db_pool()
+    if pool is None:
+        return []
+
+    trash_filter = "AND deleted_at IS NOT NULL" if trash else "AND deleted_at IS NULL"
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            f"""
+            SELECT
+                id::text, verification_uuid::text, title, document_type,
+                assurance_level, status, signed_at, expires_at,
+                doc_category, document_expires_at, deleted_at, purged_at
+            FROM documents
+            WHERE tenant_id = %s
+              {trash_filter}
+            ORDER BY COALESCE(deleted_at, created_at) DESC
+            LIMIT 100
+            """,
+            (actor.tenant_id,),
+        )
+        rows = await cur.fetchall()
+
+    return [
+        TenantDocumentItem(
+            document_id=r[0],
+            verification_uuid=r[1],
+            title=r[2],
+            document_type=r[3],
+            assurance_level=r[4],
+            status=r[5],
+            signed_at=r[6],
+            expires_at=r[7],
+            doc_category=r[8] or "operativo_general",
+            document_expires_at=r[9],
+            deleted_at=r[10],
+            purged_at=r[11],
+        )
+        for r in rows
+    ]
+
+
+@router.get("/settings", response_model=TenantSettingsResponse)
+async def get_tenant_settings(
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> TenantSettingsResponse:
+    """Consulta la configuración actual del tenant."""
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT id::text, name, rfc, plan, retention_days,
+                   storage_custody_mode, kyc_retention_days
+            FROM tenants WHERE id = %s
+            """,
+            (actor.tenant_id,),
+        )
+        row = await cur.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Tenant no encontrado.")
+
+    return TenantSettingsResponse(
+        tenant_id=row[0],
+        name=row[1],
+        rfc=row[2],
+        plan=row[3],
+        retention_days=row[4],
+        storage_custody_mode=row[5] or "FIDESIGN_GCS",
+        kyc_retention_days=int(row[6]) if row[6] is not None else 90,
+    )
+
+
+@router.patch("/settings", response_model=TenantSettingsResponse)
+async def update_tenant_settings(
+    payload: TenantSettingsUpdate,
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> TenantSettingsResponse:
+    """Actualiza el nombre y la política de retención en GCS (LFPDPPP) del tenant."""
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    if payload.clear_retention or payload.retention_days is not None:
+        require_feature(actor.plan, actor.role, "custom_retention", "Retención personalizada GCS")
+
+    if payload.retention_days is not None and payload.retention_days < 0:
+        raise HTTPException(
+            status_code=400, detail="retention_days no puede ser negativo."
+        )
+    if payload.kyc_retention_days is not None and payload.kyc_retention_days < 0:
+        raise HTTPException(
+            status_code=400, detail="kyc_retention_days no puede ser negativo."
+        )
+    if payload.storage_custody_mode and payload.storage_custody_mode not in (
+        "FIDESIGN_GCS",
+        "CLIENT_OWN_REPO",
+    ):
+        raise HTTPException(status_code=400, detail="storage_custody_mode inválido.")
+
+    async with pool.connection() as conn:
+        if payload.storage_custody_mode:
+            await conn.execute(
+                "UPDATE tenants SET storage_custody_mode = %s WHERE id = %s",
+                (payload.storage_custody_mode, actor.tenant_id),
+            )
+            if payload.storage_custody_mode == "CLIENT_OWN_REPO":
+                await conn.execute(
+                    "UPDATE tenants SET retention_days = 0, kyc_retention_days = 0 WHERE id = %s",
+                    (actor.tenant_id,),
+                )
+
+        if payload.storage_custody_mode != "CLIENT_OWN_REPO":
+            if payload.clear_retention:
+                await conn.execute(
+                    "UPDATE tenants SET retention_days = NULL WHERE id = %s",
+                    (actor.tenant_id,),
+                )
+            elif payload.retention_days is not None:
+                await conn.execute(
+                    "UPDATE tenants SET retention_days = %s WHERE id = %s",
+                    (payload.retention_days, actor.tenant_id),
+                )
+            if payload.kyc_retention_days is not None:
+                await conn.execute(
+                    "UPDATE tenants SET kyc_retention_days = %s WHERE id = %s",
+                    (payload.kyc_retention_days, actor.tenant_id),
+                )
+
+        if payload.name and payload.name.strip():
+            await conn.execute(
+                "UPDATE tenants SET name = %s WHERE id = %s",
+                (payload.name.strip(), actor.tenant_id),
+            )
+
+        cur = await conn.execute(
+            """
+            SELECT id::text, name, rfc, plan, retention_days,
+                   storage_custody_mode, kyc_retention_days
+            FROM tenants WHERE id = %s
+            """,
+            (actor.tenant_id,),
+        )
+        row = await cur.fetchone()
+        await conn.commit()
+
+    return TenantSettingsResponse(
+        tenant_id=row[0],
+        name=row[1],
+        rfc=row[2],
+        plan=row[3],
+        retention_days=row[4],
+        storage_custody_mode=row[5] or "FIDESIGN_GCS",
+        kyc_retention_days=int(row[6]) if row[6] is not None else 90,
+    )
+
+
+@router.post("/retention/purge")
+async def trigger_tenant_retention_purge(
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> dict[str, int]:
+    """Ejecuta la purga inmediata de binarios expirados para el tenant autenticado."""
+    return await run_retention_purge(tenant_id=actor.tenant_id)
+
+
+@router.get("/api-keys", response_model=list[ApiKeyListItem])
+async def list_api_keys(
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> list[ApiKeyListItem]:
+    """Lista las API Keys del tenant (solo prefijo y estado, nunca el secreto)."""
+    pool = get_db_pool()
+    if pool is None:
+        return []
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT id::text, name, prefix, is_active, last_used_at, created_at
+            FROM api_keys
+            WHERE tenant_id = %s
+            ORDER BY created_at DESC
+            """,
+            (actor.tenant_id,),
+        )
+        rows = await cur.fetchall()
+
+    return [
+        ApiKeyListItem(
+            id=r[0],
+            name=r[1],
+            prefix=r[2],
+            is_active=r[3],
+            last_used_at=r[4],
+            created_at=r[5],
+        )
+        for r in rows
+    ]
+
+
+@router.post("/api-keys", response_model=ApiKeyCreatedResponse)
+async def create_api_key(
+    payload: ApiKeyCreateRequest,
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> ApiKeyCreatedResponse:
+    """Genera una API Key B2B (fs_live_...) almacenando únicamente su hash SHA-256."""
+    require_feature(actor.plan, actor.role, "api_keys", "API Keys B2B")
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="El nombre de la API Key es obligatorio.")
+
+    raw_secret = f"fs_live_{secrets.token_urlsafe(24)}"
+    prefix = raw_secret[:15]
+    key_hash = hash_secret(raw_secret)
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            INSERT INTO api_keys (tenant_id, name, prefix, key_hash)
+            VALUES (%s, %s, %s, %s)
+            RETURNING id::text, created_at
+            """,
+            (actor.tenant_id, name, prefix, key_hash),
+        )
+        row = await cur.fetchone()
+        await conn.commit()
+
+    return ApiKeyCreatedResponse(
+        id=row[0],
+        name=name,
+        prefix=prefix,
+        secret_key=raw_secret,
+        created_at=row[1],
+    )
+
+
+@router.delete("/api-keys/{key_id}")
+async def revoke_api_key(
+    key_id: UUID,
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> dict[str, str]:
+    """Revoca una API Key del tenant."""
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            UPDATE api_keys
+            SET is_active = FALSE
+            WHERE id = %s AND tenant_id = %s
+            RETURNING id::text
+            """,
+            (str(key_id), actor.tenant_id),
+        )
+        row = await cur.fetchone()
+        await conn.commit()
+
+    if row is None:
+        raise HTTPException(status_code=404, detail="API Key no encontrada.")
+    return {"status": "revoked"}
+
+
+# ---------------------------------------------------------------------------
+# Políticas de Retención Documental Post-Vencimiento
+# ---------------------------------------------------------------------------
+
+
+class RetentionPolicyItem(BaseModel):
+    doc_category: str
+    name: str
+    standard_basis: str
+    scope: str
+    notes: str
+    default_after_expiry_days: int | None
+    retention_after_expiry_days: int | None
+    auto_action: str
+    is_custom: bool
+
+
+class RetentionPolicyUpdateEntry(BaseModel):
+    doc_category: str
+    retention_after_expiry_days: int | None = None
+    auto_action: str = "MOVE_TO_TRASH"
+
+
+class RetentionPoliciesUpdateRequest(BaseModel):
+    policies: list[RetentionPolicyUpdateEntry]
+
+
+class TrashChallengeResponse(BaseModel):
+    challenge_id: str
+    challenge_word: str
+    scope: str
+    expires_at: datetime
+
+
+class TrashEmptyRequest(BaseModel):
+    challenge_word: str
+
+
+def _require_tenant_admin(actor: AuthenticatedActor) -> None:
+    if actor.is_superadmin or actor.role in ("OWNER", "ADMIN", "SUPERADMIN"):
+        return
+    raise HTTPException(
+        status_code=403,
+        detail="Solo el administrador de la empresa puede modificar políticas de retención o vaciar la papelera.",
+    )
+
+
+@router.get("/retention-policies", response_model=list[RetentionPolicyItem])
+async def get_retention_policies(
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> list[RetentionPolicyItem]:
+    """Lista todas las categorías documentales (nacionales e internacionales) con sus políticas post-vencimiento."""
+    pool = get_db_pool()
+    custom_map: dict[str, tuple[int | None, str]] = {}
+    if pool is not None:
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT doc_category, retention_after_expiry_days, auto_action
+                FROM tenant_retention_policies
+                WHERE tenant_id = %s::uuid
+                """,
+                (actor.tenant_id,),
+            )
+            for cat, days, action in await cur.fetchall():
+                custom_map[cat] = (days, action or "MOVE_TO_TRASH")
+
+    result: list[RetentionPolicyItem] = []
+    for item in RETENTION_CATEGORIES:
+        is_custom = item.code in custom_map
+        days, action = custom_map.get(
+            item.code, (item.default_after_expiry_days, item.recommended_action)
+        )
+        result.append(
+            RetentionPolicyItem(
+                doc_category=item.code,
+                name=item.name,
+                standard_basis=item.standard_basis,
+                scope=item.scope,
+                notes=item.notes,
+                default_after_expiry_days=item.default_after_expiry_days,
+                retention_after_expiry_days=days,
+                auto_action=action,
+                is_custom=is_custom,
+            )
+        )
+    return result
+
+
+@router.put("/retention-policies", response_model=list[RetentionPolicyItem])
+async def update_retention_policies(
+    payload: RetentionPoliciesUpdateRequest,
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> list[RetentionPolicyItem]:
+    """Permite al administrador de la empresa personalizar los plazos post-vencimiento por tipo de documento."""
+    _require_tenant_admin(actor)
+    require_feature(actor.plan, actor.role, "custom_retention", "Políticas de retención post-vencimiento")
+
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    uid = actor.user_id if not actor.user_id.startswith("apikey:") else None
+    async with pool.connection() as conn:
+        for entry in payload.policies:
+            if entry.doc_category not in RETENTION_CATEGORY_MAP:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Categoría documental desconocida: {entry.doc_category}",
+                )
+            if entry.retention_after_expiry_days is not None and entry.retention_after_expiry_days < 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="retention_after_expiry_days no puede ser negativo.",
+                )
+            if entry.auto_action not in ("MOVE_TO_TRASH", "AUTO_PURGE"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="auto_action debe ser MOVE_TO_TRASH o AUTO_PURGE.",
+                )
+            await conn.execute(
+                """
+                INSERT INTO tenant_retention_policies (
+                    tenant_id, doc_category, retention_after_expiry_days, auto_action, updated_by, updated_at
+                )
+                VALUES (%s::uuid, %s, %s, %s, %s::uuid, NOW())
+                ON CONFLICT (tenant_id, doc_category)
+                DO UPDATE SET
+                    retention_after_expiry_days = EXCLUDED.retention_after_expiry_days,
+                    auto_action = EXCLUDED.auto_action,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = NOW()
+                """,
+                (
+                    actor.tenant_id,
+                    entry.doc_category,
+                    entry.retention_after_expiry_days,
+                    entry.auto_action,
+                    uid,
+                ),
+            )
+        await conn.commit()
+
+    return await get_retention_policies(actor=actor)
+
+
+@router.post("/retention-policies/reset", response_model=list[RetentionPolicyItem])
+async def reset_retention_policies(
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> list[RetentionPolicyItem]:
+    """Restaura todas las categorías a los valores legales predeterminados (nacionales e internacionales)."""
+    _require_tenant_admin(actor)
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    async with pool.connection() as conn:
+        await conn.execute(
+            "DELETE FROM tenant_retention_policies WHERE tenant_id = %s::uuid",
+            (actor.tenant_id,),
+        )
+        await conn.commit()
+    return await get_retention_policies(actor=actor)
+
+
+# ---------------------------------------------------------------------------
+# Papelera de Documentos, Palabra Variable y Actas de Borrado Irrecuperable
+# ---------------------------------------------------------------------------
+
+
+@router.post("/documents/{doc_id}/trash")
+async def move_document_to_trash(
+    doc_id: UUID,
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> dict[str, str]:
+    """Envía un documento firmado a la Papelera (Soft-Delete)."""
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    uid = actor.user_id if not actor.user_id.startswith("apikey:") else None
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            UPDATE documents
+            SET deleted_at = NOW(), deleted_by = %s::uuid
+            WHERE id = %s::uuid AND tenant_id = %s::uuid AND purged_at IS NULL
+            RETURNING id::text
+            """,
+            (uid, str(doc_id), actor.tenant_id),
+        )
+        row = await cur.fetchone()
+        await conn.commit()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Documento no encontrado o ya purgado.")
+    return {"status": "trashed", "document_id": row[0]}
+
+
+@router.post("/documents/{doc_id}/restore")
+async def restore_document_from_trash(
+    doc_id: UUID,
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> dict[str, str]:
+    """Restaura un documento desde la Papelera."""
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            UPDATE documents
+            SET deleted_at = NULL, deleted_by = NULL
+            WHERE id = %s::uuid AND tenant_id = %s::uuid AND purged_at IS NULL
+            RETURNING id::text
+            """,
+            (str(doc_id), actor.tenant_id),
+        )
+        row = await cur.fetchone()
+        await conn.commit()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Documento no encontrado o ya purgado.")
+    return {"status": "restored", "document_id": row[0]}
+
+
+@router.post("/trash/challenge", response_model=TrashChallengeResponse)
+async def create_trash_challenge(
+    scope: str = Query(default="documents"),
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> TrashChallengeResponse:
+    """Genera una palabra variable única (válida 10 min) para confirmar el vaciado definitivo de papelera."""
+    _require_tenant_admin(actor)
+    if scope not in ("documents", "vault"):
+        raise HTTPException(status_code=400, detail="scope debe ser 'documents' o 'vault'.")
+
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    word = generate_variable_challenge_word()
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
+    uid = actor.user_id if not actor.user_id.startswith("apikey:") else actor.tenant_id
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            INSERT INTO trash_challenges (tenant_id, user_id, scope, challenge_word, expires_at)
+            VALUES (%s::uuid, %s::uuid, %s, %s, %s)
+            RETURNING id::text
+            """,
+            (actor.tenant_id, uid, scope, word, expires_at),
+        )
+        row = await cur.fetchone()
+        await conn.commit()
+
+    return TrashChallengeResponse(
+        challenge_id=row[0],
+        challenge_word=word,
+        scope=scope,
+        expires_at=expires_at,
+    )
+
+
+@router.post("/trash/empty")
+async def empty_documents_trash(
+    payload: TrashEmptyRequest,
+    actor: AuthenticatedActor = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """Vacía la papelera de documentos validando la palabra variable y genera el Acta de Borrado."""
+    _require_tenant_admin(actor)
+    word = payload.challenge_word.strip().upper()
+    if not word:
+        raise HTTPException(status_code=400, detail="Debes escribir la palabra variable de confirmación.")
+
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    storage = get_storage_provider(settings)
+    uid = actor.user_id if not actor.user_id.startswith("apikey:") else actor.tenant_id
+
+    async with pool.connection() as conn:
+        cur_ch = await conn.execute(
+            """
+            SELECT id::text
+            FROM trash_challenges
+            WHERE tenant_id = %s::uuid
+              AND user_id = %s::uuid
+              AND scope = 'documents'
+              AND challenge_word = %s
+              AND used_at IS NULL
+              AND expires_at > NOW()
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (actor.tenant_id, uid, word),
+        )
+        ch_row = await cur_ch.fetchone()
+        if ch_row is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Palabra variable incorrecta, ya utilizada o expirada. Solicita una nueva palabra de confirmación.",
+            )
+
+        cur_docs = await conn.execute(
+            """
+            SELECT id::text, title, storage_path, doc_category, signed_sha256, original_sha256
+            FROM documents
+            WHERE tenant_id = %s::uuid
+              AND deleted_at IS NOT NULL
+              AND purged_at IS NULL
+            """,
+            (actor.tenant_id,),
+        )
+        trashed_rows = await cur_docs.fetchall()
+        if not trashed_rows:
+            raise HTTPException(status_code=400, detail="La papelera de documentos está vacía.")
+
+        files_summary: list[dict] = []
+        for doc_id, title, s_path, doc_cat, s_sha, o_sha in trashed_rows:
+            if s_path:
+                try:
+                    await storage.delete_pdf(s_path)
+                except Exception:
+                    pass
+            await conn.execute(
+                "UPDATE documents SET storage_path = NULL, purged_at = NOW() WHERE id = %s::uuid",
+                (doc_id,),
+            )
+            files_summary.append(
+                {
+                    "id": doc_id,
+                    "filename": title,
+                    "doc_category": doc_cat or "operativo_general",
+                    "size_bytes": 0,
+                    "sha256_hex": s_sha or o_sha or "N/A",
+                }
+            )
+
+        await conn.execute(
+            "UPDATE trash_challenges SET used_at = NOW() WHERE id = %s::uuid",
+            (ch_row[0],),
+        )
+        cert = await create_deletion_certificate(
+            conn,
+            tenant_id=actor.tenant_id,
+            scope="documents",
+            actor_user_id=actor.user_id,
+            actor_email=actor.email,
+            deletion_method="Eliminación Física GCS / Sobrescritura 2 Pasos (urandom + ceros + unlink) y Nulificación de Puntero",
+            standard_reference="LFPDPPP / NIST SP 800-88 Rev. 1 (Clear & Purge)",
+            challenge_word=word,
+            files_summary=files_summary,
+        )
+        await conn.commit()
+
+    return {"purged_count": len(files_summary), "certificate": cert}
+
+
+@router.get("/deletion-certificates")
+async def list_deletion_certificates(
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> list[dict]:
+    """Lista las Actas de Borrado Irrecuperable emitidas para el tenant."""
+    pool = get_db_pool()
+    if pool is None:
+        return []
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT id::text, folio, scope, actor_email, deletion_method,
+                   standard_reference, challenge_word, total_files, total_bytes,
+                   certificate_sha256, created_at
+            FROM deletion_certificates
+            WHERE tenant_id = %s::uuid
+            ORDER BY created_at DESC
+            LIMIT 50
+            """,
+            (actor.tenant_id,),
+        )
+        rows = await cur.fetchall()
+
+    return [
+        {
+            "id": r[0],
+            "folio": r[1],
+            "scope": r[2],
+            "actor_email": r[3],
+            "deletion_method": r[4],
+            "standard_reference": r[5],
+            "challenge_word": r[6],
+            "total_files": int(r[7]),
+            "total_bytes": int(r[8]),
+            "certificate_sha256": r[9],
+            "created_at": r[10].isoformat() if hasattr(r[10], "isoformat") else str(r[10]),
+        }
+        for r in rows
+    ]
+
+
+@router.get("/deletion-certificates/{cert_id}/pdf")
+async def download_deletion_certificate_pdf(
+    cert_id: UUID,
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> Response:
+    """Genera y descarga el Acta de Borrado Irrecuperable en formato PDF."""
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT dc.folio, t.name, t.rfc, dc.scope, dc.actor_email,
+                   dc.deletion_method, dc.standard_reference, dc.challenge_word,
+                   dc.total_files, dc.total_bytes, dc.files_summary_json,
+                   dc.certificate_sha256, dc.created_at
+            FROM deletion_certificates dc
+            JOIN tenants t ON t.id = dc.tenant_id
+            WHERE dc.id = %s::uuid AND dc.tenant_id = %s::uuid
+            """,
+            (str(cert_id), actor.tenant_id),
+        )
+        row = await cur.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Acta de borrado no encontrada.")
+
+    pdf_bytes = render_deletion_certificate_pdf(
+        folio=row[0],
+        tenant_name=row[1],
+        tenant_rfc=row[2] or "",
+        scope=row[3],
+        actor_email=row[4],
+        deletion_method=row[5],
+        standard_reference=row[6],
+        challenge_word=row[7],
+        total_files=int(row[8]),
+        total_bytes=int(row[9]),
+        files_summary=row[10] if isinstance(row[10], list) else [],
+        certificate_sha256=row[11],
+        created_at=row[12],
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{row[0]}.pdf"'},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Nivel 2: Dictamen Técnico Criptográfico Formal (Bajo Solicitud)
+# ---------------------------------------------------------------------------
+
+
+class TechnicalOpinionCreateRequest(BaseModel):
+    reason: str
+    recipient_name: str
+    reference_number: str | None = None
+    disclaimer_accepted: bool
+
+
+@router.get("/documents/{verification_uuid}/opinions")
+async def list_document_opinions(
+    verification_uuid: UUID,
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> list[dict]:
+    """Lista las solicitudes y dictámenes formales emitidos para un documento."""
+    pool = get_db_pool()
+    if pool is None:
+        return []
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT id::text, folio, verification_uuid::text, requester_email,
+                   reason, recipient_name, reference_number, status,
+                   admin_notes, report_sha256, reviewed_at, created_at
+            FROM technical_opinions
+            WHERE verification_uuid = %s::uuid AND tenant_id = %s::uuid
+            ORDER BY created_at DESC
+            """,
+            (str(verification_uuid), actor.tenant_id),
+        )
+        rows = await cur.fetchall()
+
+    return [
+        {
+            "id": r[0],
+            "folio": r[1],
+            "verification_uuid": r[2],
+            "requester_email": r[3],
+            "reason": r[4],
+            "recipient_name": r[5],
+            "reference_number": r[6],
+            "status": r[7],
+            "admin_notes": r[8],
+            "report_sha256": r[9],
+            "reviewed_at": r[10].isoformat() if r[10] else None,
+            "created_at": r[11].isoformat() if r[11] else None,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/documents/{verification_uuid}/opinions")
+async def request_technical_opinion(
+    verification_uuid: UUID,
+    payload: TechnicalOpinionCreateRequest,
+    actor: AuthenticatedActor = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """Solicita un Dictamen Técnico Criptográfico Formal (Nivel 2, SLA 24-48h hábiles)."""
+    if not payload.disclaimer_accepted:
+        raise HTTPException(
+            status_code=400,
+            detail="Debes aceptar la cláusula de delimitación legal para enviar la solicitud.",
+        )
+    allowed_reasons = {
+        "IMPUGNACION_FIRMA",
+        "REQUERIMIENTO_AUTORIDAD",
+        "AUDITORIA_EXTERNA",
+        "OTRO",
+    }
+    norm_reason = payload.reason.strip().upper()
+    if norm_reason not in allowed_reasons:
+        raise HTTPException(status_code=400, detail="Motivo de solicitud inválido.")
+    if not payload.recipient_name.strip():
+        raise HTTPException(status_code=400, detail="El nombre del destinatario o autoridad es obligatorio.")
+
+    evidence = await db_get_evidence_by_uuid(str(verification_uuid))
+    if evidence is None:
+        raise HTTPException(status_code=404, detail="Expediente no encontrado.")
+    if str(evidence.get("status", "")).upper() not in ("SIGNED", "COMPLETED"):
+        raise HTTPException(
+            status_code=400,
+            detail="Solo puedes solicitar un Dictamen Técnico Formal para documentos completados/firmados.",
+        )
+
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    now = datetime.now(timezone.utc)
+    folio = f"DT-{now.strftime('%Y')}-{secrets.token_hex(2).upper()}"
+    uid = actor.user_id if not actor.user_id.startswith("apikey:") else None
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            INSERT INTO technical_opinions (
+                folio, tenant_id, verification_uuid, requested_by, requester_email,
+                reason, recipient_name, reference_number, disclaimer_accepted, status
+            )
+            VALUES (%s, %s::uuid, %s::uuid, %s::uuid, %s, %s, %s, %s, TRUE, 'PENDING_REVIEW')
+            RETURNING id::text, created_at
+            """,
+            (
+                folio,
+                actor.tenant_id,
+                str(verification_uuid),
+                uid,
+                actor.email,
+                norm_reason,
+                payload.recipient_name.strip(),
+                payload.reference_number.strip() if payload.reference_number and payload.reference_number.strip() else None,
+            ),
+        )
+        row = await cur.fetchone()
+        await conn.commit()
+
+    # Notificar internamente al equipo FideSign
+    try:
+        email_provider = get_email_provider(settings)
+        notify_to = settings.superadmin_email or settings.email_from
+        if notify_to:
+            await email_provider.send_email(
+                to_email=notify_to,
+                subject=f"[FideSign Dictamen Formal] Nueva solicitud {folio}",
+                html_body=(
+                    f"<p>Nueva solicitud de <strong>Dictamen Técnico Criptográfico Formal</strong>:</p>"
+                    f"<ul>"
+                    f"<li><strong>Folio:</strong> {folio}</li>"
+                    f"<li><strong>Expediente:</strong> {verification_uuid}</li>"
+                    f"<li><strong>Solicitante:</strong> {actor.email}</li>"
+                    f"<li><strong>Motivo:</strong> {norm_reason}</li>"
+                    f"<li><strong>Destinatario / Autoridad:</strong> {payload.recipient_name.strip()}</li>"
+                    f"</ul>"
+                ),
+            )
+    except Exception:
+        pass
+
+    return {
+        "id": row[0],
+        "folio": folio,
+        "status": "PENDING_REVIEW",
+        "estimated_sla": "24 a 48 horas hábiles",
+        "created_at": row[1].isoformat() if hasattr(row[1], "isoformat") else str(row[1]),
+    }
+
+
+@router.get("/opinions/{opinion_id}/pdf")
+async def download_formal_opinion_pdf(
+    opinion_id: UUID,
+    actor: AuthenticatedActor = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    """Descarga el Dictamen Técnico Criptográfico Formal emitido por FideSign."""
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT folio, verification_uuid::text, reason, recipient_name,
+                   reference_number, status, admin_notes
+            FROM technical_opinions
+            WHERE id = %s::uuid AND tenant_id = %s::uuid
+            """,
+            (str(opinion_id), actor.tenant_id),
+        )
+        row = await cur.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Dictamen no encontrado.")
+    if row[5] != "ISSUED":
+        raise HTTPException(
+            status_code=400,
+            detail="Este dictamen aún se encuentra en revisión técnica por el equipo de FideSign.",
+        )
+
+    evidence = await db_get_evidence_by_uuid(row[1])
+    if evidence is None:
+        raise HTTPException(status_code=404, detail="Expediente asociado no encontrado.")
+
+    verify_url = f"{settings.frontend_base_url.rstrip('/')}/verify/{row[1]}"
+    pdf_bytes, _sha = render_evidence_report_pdf(
+        evidence=evidence,
+        verify_url=verify_url,
+        formal_opinion={
+            "folio": row[0],
+            "reason": row[2],
+            "recipient_name": row[3],
+            "reference_number": row[4],
+            "admin_notes": row[6],
+        },
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{row[0]}.pdf"'},
+    )

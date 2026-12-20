@@ -1,0 +1,60 @@
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: fidesign-tunnel-prd
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:?Define CLOUDFLARE_TUNNEL_TOKEN en el .env del VPS}
+    depends_on:
+      - frontend
+      - backend
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: fidesign-backend-prod
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env.prod.example
+    environment:
+      - DATABASE_URL=${DATABASE_URL:-}
+      - STORAGE_PROVIDER=${STORAGE_PROVIDER:-local}
+      - GCS_BUCKET_NAME=${GCS_BUCKET_NAME:-}
+      - GOOGLE_APPLICATION_CREDENTIALS=/app/secrets/gcs-key.json
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-}
+      - COOKIE_DOMAIN=${COOKIE_DOMAIN:-.fidesign.mx}
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
+      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
+      - EMAIL_PROVIDER=${EMAIL_PROVIDER:-log}
+      - SMTP_HOST=${SMTP_HOST:-}
+      - SMTP_PORT=${SMTP_PORT:-587}
+      - SMTP_USE_TLS=${SMTP_USE_TLS:-true}
+      - SMTP_FROM_EMAIL=${SMTP_FROM_EMAIL:-no-reply@fidesign.mx}
+      - SMTP_USERNAME=${SMTP_USERNAME:-}
+      - SMTP_PASSWORD=${SMTP_PASSWORD:-}
+      - META_WHATSAPP_ENABLED=${META_WHATSAPP_ENABLED:-false}
+      - META_WHATSAPP_PHONE_NUMBER_ID=${META_WHATSAPP_PHONE_NUMBER_ID:-}
+      - META_WHATSAPP_ACCESS_TOKEN=${META_WHATSAPP_ACCESS_TOKEN:-}
+      - META_WHATSAPP_TEMPLATE_NAME=${META_WHATSAPP_TEMPLATE_NAME:-fidesign_otp}
+      - META_WHATSAPP_TEMPLATE_LANG=${META_WHATSAPP_TEMPLATE_LANG:-es_MX}
+      - META_WHATSAPP_API_VERSION=${META_WHATSAPP_API_VERSION:-v25.0}
+    volumes:
+      - fidesign_storage:/app/storage
+      - ./secrets:/app/secrets:ro
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.prod
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-https://api.fidesign.mx}
+    container_name: fidesign-frontend-prod
+    restart: unless-stopped
+    depends_on:
+      - backend
+
+volumes:
+  fidesign_storage:

@@ -1,0 +1,981 @@
+"use client";
+
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useEffect, useState } from "react";
+import { SiteHeader } from "@/components/SiteHeader";
+import {
+  ApiKeyCreatedResponse,
+  ApiKeyListItem,
+  createApiKey,
+  DeletionCertificateItem,
+  downloadDeletionCertificatePdf,
+  emptyDocumentsTrash,
+  getCurrentSession,
+  getRetentionPolicies,
+  getTenantSettings,
+  listApiKeys,
+  listDeletionCertificates,
+  listTenantDocuments,
+  logoutSession,
+  purgeTenantExpiredFiles,
+  requestTrashChallenge,
+  resetRetentionPolicies,
+  restoreTenantDocument,
+  RetentionPolicyItem,
+  revokeApiKey,
+  TenantDocumentItem,
+  TrashChallengeResponse,
+  trashTenantDocument,
+  updateRetentionPolicies,
+  updateTenantRetention,
+  UserSession,
+} from "@/lib/api";
+
+export default function DashboardPage() {
+  const router = useRouter();
+  const [session, setSession] = useState<UserSession | null>(null);
+  const [docs, setDocs] = useState<TenantDocumentItem[]>([]);
+  const [trashedDocs, setTrashedDocs] = useState<TenantDocumentItem[]>([]);
+  const [showDocTrash, setShowDocTrash] = useState(false);
+  const [keys, setKeys] = useState<ApiKeyListItem[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  // Políticas de retención post-vencimiento
+  const [policies, setPolicies] = useState<RetentionPolicyItem[]>([]);
+  const [savingPolicies, setSavingPolicies] = useState(false);
+  const [policiesMsg, setPoliciesMsg] = useState<string | null>(null);
+
+  // Papelera con palabra variable y Actas de Borrado
+  const [deletionCerts, setDeletionCerts] = useState<DeletionCertificateItem[]>([]);
+  const [trashChallenge, setTrashChallenge] = useState<TrashChallengeResponse | null>(null);
+  const [trashConfirmInput, setTrashConfirmInput] = useState("");
+  const [emptyingTrash, setEmptyingTrash] = useState(false);
+  const [lastCertificate, setLastCertificate] = useState<DeletionCertificateItem | null>(null);
+
+  const [tenantName, setTenantName] = useState("");
+  const [retentionValue, setRetentionValue] = useState<string>("90");
+  const [custodyMode, setCustodyMode] = useState<"FIDESIGN_GCS" | "CLIENT_OWN_REPO">("FIDESIGN_GCS");
+  const [kycRetentionDays, setKycRetentionDays] = useState<number>(90);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [purging, setPurging] = useState(false);
+  const [settingsSavedMsg, setSettingsSavedMsg] = useState<string | null>(null);
+
+  const [newKeyName, setNewKeyName] = useState("");
+  const [createdKey, setCreatedKey] = useState<ApiKeyCreatedResponse | null>(
+    null
+  );
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const loadAll = async () => {
+    const me = await getCurrentSession();
+    if (!me) {
+      router.replace("/login");
+      return;
+    }
+    setSession(me);
+    setTenantName(me.tenant_name);
+    setRetentionValue(
+      me.retention_days === null || me.retention_days === undefined
+        ? "null"
+        : String(me.retention_days)
+    );
+
+    const [docList, trashList, keyList, tSettings, policyList, certList] = await Promise.all([
+      listTenantDocuments(false),
+      listTenantDocuments(true).catch(() => []),
+      listApiKeys(),
+      getTenantSettings().catch(() => null),
+      getRetentionPolicies().catch(() => []),
+      listDeletionCertificates().catch(() => []),
+    ]);
+    setDocs(docList);
+    setTrashedDocs(trashList);
+    setKeys(keyList);
+    setPolicies(policyList);
+    setDeletionCerts(certList);
+    if (tSettings) {
+      setCustodyMode(tSettings.storage_custody_mode);
+      setKycRetentionDays(tSettings.kyc_retention_days);
+      setRetentionValue(
+        tSettings.retention_days === null || tSettings.retention_days === undefined
+          ? "null"
+          : String(tSettings.retention_days)
+      );
+    }
+    setLoading(false);
+  };
+
+  useEffect(() => {
+    loadAll().catch(() => {
+      router.replace("/login");
+    });
+  }, [router]);
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingSettings(true);
+    setSettingsSavedMsg(null);
+    setActionError(null);
+    try {
+      const retentionDays =
+        custodyMode === "CLIENT_OWN_REPO"
+          ? 0
+          : retentionValue === "null"
+          ? null
+          : Number(retentionValue);
+      await updateTenantRetention({
+        name: tenantName,
+        retentionDays,
+        storageCustodyMode: custodyMode,
+        kycRetentionDays: custodyMode === "CLIENT_OWN_REPO" ? 0 : kycRetentionDays,
+      });
+      setSettingsSavedMsg("Configuración de custodia y retención guardada.");
+    } catch (err: unknown) {
+      setActionError(
+        err instanceof Error ? err.message : "No se pudo guardar la configuración."
+      );
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleCreateKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newKeyName.trim()) return;
+    setActionError(null);
+    try {
+      const created = await createApiKey(newKeyName.trim());
+      setCreatedKey(created);
+      setNewKeyName("");
+      setKeys(await listApiKeys());
+    } catch (err: unknown) {
+      setActionError(
+        err instanceof Error ? err.message : "No se pudo generar la API Key."
+      );
+    }
+  };
+
+  const handleRevokeKey = async (keyId: string) => {
+    await revokeApiKey(keyId);
+    setKeys(await listApiKeys());
+  };
+
+  const handleLogout = async () => {
+    await logoutSession();
+    router.replace("/login");
+  };
+
+  if (loading || !session) {
+    return (
+      <main className="mx-auto max-w-4xl px-4 py-12 text-center text-sm text-slate-600">
+        Cargando panel de empresa...
+      </main>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A]">
+      <SiteHeader active="dashboard" />
+
+      <main className="mx-auto max-w-5xl space-y-8 px-4 py-10 sm:px-6">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#CBD5E1] pb-5">
+          <div>
+            <h1 className="font-display text-2xl font-bold text-[#0F172A]">
+              Panel de Empresa — {session.tenant_name}
+            </h1>
+            <p className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-[#334155]">
+              <span>{session.email}</span>
+              <span className="rounded-full bg-[#E0F2FE] px-2 py-0.5 font-mono text-[11px] font-semibold uppercase text-[#1E3A8A]">
+                Plan: {session.entitlements?.display_name || session.plan}
+              </span>
+              <span
+                className={`rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold uppercase ${
+                  session.is_superadmin
+                    ? "bg-[#4F46E5]/10 text-[#4F46E5]"
+                    : "bg-slate-100 text-[#334155]"
+                }`}
+              >
+                Rol: {session.role}
+              </span>
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
+            {session.is_superadmin && (
+              <Link
+                href="/admin"
+                className="rounded-[10px] bg-[#4F46E5] px-3.5 py-2 text-white transition hover:bg-[#4338CA]"
+              >
+                Panel Admin FideSign
+              </Link>
+            )}
+            <Link
+              href="/vault"
+              className="rounded-[10px] border border-[#CBD5E1] bg-white px-3.5 py-2 text-[#0F172A] transition hover:bg-[#F8FAFC]"
+            >
+              Expedientes
+            </Link>
+            <Link
+              href="/"
+              className="rounded-[10px] bg-[#0284C7] px-3.5 py-2 text-white transition hover:bg-[#0369A1]"
+            >
+              Firmar PDF
+            </Link>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="rounded-[10px] border border-[#CBD5E1] bg-white px-3.5 py-2 text-[#334155] transition hover:bg-[#F8FAFC]"
+            >
+              Cerrar sesión
+            </button>
+          </div>
+        </div>
+
+        {actionError && (
+          <div className="rounded-[10px] border border-[#DC2626]/40 bg-[#FEF2F2] p-3 text-xs text-[#991B1B]">
+            {actionError}
+          </div>
+        )}
+
+        {session.entitlements && (
+          <section className="space-y-4 rounded-[12px] border border-[#CBD5E1] bg-white p-6 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-display text-base font-bold text-[#0F172A]">
+                Cuotas y Funcionalidades del Plan
+              </h2>
+              <span className="font-mono text-xs font-semibold text-[#0284C7]">
+                {session.is_superadmin
+                  ? "Acceso total sin restricciones"
+                  : session.entitlements.display_name}
+              </span>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-4">
+              <div className="rounded-[10px] border border-[#CBD5E1] bg-[#F8FAFC] p-3.5 text-xs">
+                <div className="text-[#334155]">Firmas este mes</div>
+                <div className="mt-1 font-mono text-lg font-bold text-[#0F172A]">
+                  {session.entitlements.signatures_this_month} /{" "}
+                  {session.entitlements.max_signatures_per_month < 0
+                    ? "∞"
+                    : session.entitlements.max_signatures_per_month}
+                </div>
+                {(session.entitlements.paid_overage_this_month ?? 0) > 0 && (
+                  <div className="mt-0.5 text-[11px] text-[#0284C7]">
+                    +{session.entitlements.paid_overage_this_month} con saldo prepago
+                  </div>
+                )}
+              </div>
+              <div className="rounded-[10px] border border-[#CBD5E1] bg-[#F8FAFC] p-3.5 text-xs">
+                <div className="text-[#334155]">Saldo prepago disponible</div>
+                <div className="mt-1 font-mono text-lg font-bold text-[#059669]">
+                  ${(session.entitlements.credit_balance_mxn ?? 0).toFixed(2)} MXN
+                </div>
+                <div className="mt-0.5 text-[11px] text-[#64748B]">
+                  Tarifa adicional: ${(session.entitlements.overage_price_mxn ?? 35).toFixed(2)}/firma
+                </div>
+              </div>
+              <div className="rounded-[10px] border border-[#CBD5E1] bg-[#F8FAFC] p-3.5 text-xs">
+                <div className="text-[#334155]">Verificaciones este mes</div>
+                <div className="mt-1 font-mono text-lg font-bold text-[#0F172A]">
+                  {session.entitlements.verifications_this_month} /{" "}
+                  {session.entitlements.max_verifications_per_month < 0
+                    ? "∞"
+                    : session.entitlements.max_verifications_per_month}
+                </div>
+              </div>
+              <div className="rounded-[10px] border border-[#CBD5E1] bg-[#F8FAFC] p-3.5 text-xs">
+                <div className="text-[#334155]">Expedientes almacenados</div>
+                <div className="mt-1 font-mono text-lg font-bold text-[#0F172A]">
+                  {session.entitlements.stored_documents} /{" "}
+                  {session.entitlements.max_stored_documents < 0
+                    ? "∞"
+                    : session.entitlements.max_stored_documents}
+                </div>
+              </div>
+            </div>
+
+            {!session.is_superadmin &&
+              session.entitlements.max_signatures_per_month > 0 &&
+              session.entitlements.signatures_this_month >=
+                session.entitlements.max_signatures_per_month &&
+              (session.entitlements.credit_balance_mxn ?? 0) <
+                (session.entitlements.overage_price_mxn ?? 35) && (
+                <div className="rounded-[10px] border border-[#FCA5A5] bg-[#FEF2F2] p-3.5 text-xs text-[#DC2626]">
+                  <strong>Saldo agotado:</strong> Se consumieron las{" "}
+                  {session.entitlements.max_signatures_per_month} firmas incluidas este mes y no hay saldo suficiente para firmas adicionales. Tus usuarios no podrán firmar nuevos documentos hasta recargar saldo.
+                </div>
+              )}
+
+            {session.entitlements.suggest_enterprise && (
+              <div className="rounded-[10px] border border-[#BAE6FD] bg-[#F0F9FF] p-3.5 text-xs text-[#0369A1]">
+                <strong>Volumen alto detectado ({session.entitlements.signatures_this_month} firmas/mes):</strong>{" "}
+                Tu organización superó las 500 firmas mensuales. Conviene migrar al plan <strong>Enterprise</strong> para obtener tarifa preferencial ($10.00 MXN/firma adicional), Expedientes Vault y NOM-151.
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-2 pt-1 text-[11px] font-semibold">
+              {[
+                ["api_keys", "API Keys B2B"],
+                ["custom_retention", "Retención GCS"],
+                ["webhooks", "Webhooks"],
+                ["multi_signer", "Multi-Firmante"],
+                ["intake_ai", "Intake IA (.docx)"],
+                ["nom151_tsa", "NOM-151 TSA"],
+                ["vault_access", "Expedientes Vault"],
+              ].map(([key, label]) => {
+                const enabled = Boolean(session.entitlements?.features[key]);
+                return (
+                  <span
+                    key={key}
+                    className={`rounded-full px-2.5 py-0.5 ${
+                      enabled
+                        ? "bg-[#ECFDF5] text-[#059669]"
+                        : "bg-slate-100 text-slate-500"
+                    }`}
+                  >
+                    {enabled ? "✓" : "✕"} {label}
+                  </span>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        <section className="space-y-4 rounded-[12px] border border-[#CBD5E1] bg-white p-6 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="font-display text-base font-bold text-[#0F172A]">
+              {showDocTrash
+                ? `Papelera de Documentos (${trashedDocs.length})`
+                : `Documentos Firmados (${docs.length})`}
+            </h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowDocTrash(!showDocTrash)}
+                className={`rounded-full px-3 py-1 text-xs font-semibold ${
+                  showDocTrash
+                    ? "bg-[#FEF2F2] text-[#DC2626]"
+                    : "bg-slate-100 text-[#334155] hover:bg-slate-200"
+                }`}
+              >
+                {showDocTrash
+                  ? `Ver activos (${docs.length})`
+                  : `Papelera (${trashedDocs.length})`}
+              </button>
+              {showDocTrash && trashedDocs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setActionError(null);
+                    setLastCertificate(null);
+                    try {
+                      const ch = await requestTrashChallenge("documents");
+                      setTrashChallenge(ch);
+                      setTrashConfirmInput("");
+                    } catch (err) {
+                      setActionError(err instanceof Error ? err.message : "No se pudo iniciar el vaciado.");
+                    }
+                  }}
+                  className="rounded-lg bg-[#DC2626] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#B91C1C]"
+                >
+                  Vaciar Papelera
+                </button>
+              )}
+            </div>
+          </div>
+
+        {(showDocTrash ? trashedDocs : docs).length === 0 ? (
+          <p className="text-xs text-slate-500">
+            {showDocTrash ? (
+              "La papelera de documentos está vacía."
+            ) : (
+              <>
+                Aún no hay documentos firmados en este tenant.{" "}
+                <Link href="/" className="underline">
+                  Firma tu primer PDF
+                </Link>
+                .
+              </>
+            )}
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 text-slate-500">
+                  <th className="py-2 pr-4">Documento</th>
+                  <th className="py-2 pr-4">Categoría</th>
+                  <th className="py-2 pr-4">{showDocTrash ? "En papelera" : "Firmado"}</th>
+                  <th className="py-2 pr-4">Evidencia</th>
+                  <th className="py-2 text-right">Acciones</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {(showDocTrash ? trashedDocs : docs).map((doc) => (
+                  <tr key={doc.document_id}>
+                    <td className="py-2.5 pr-4 font-medium text-slate-900">
+                      {doc.title}
+                      {doc.purged_at && (
+                        <span className="ml-2 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
+                          Binario purgado
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2.5 pr-4 text-slate-600">
+                      {doc.doc_category || doc.document_type}
+                    </td>
+                    <td className="py-2.5 pr-4 text-slate-600">
+                      {showDocTrash
+                        ? doc.deleted_at
+                          ? new Date(doc.deleted_at).toLocaleString("es-MX")
+                          : "—"
+                        : doc.signed_at
+                        ? new Date(doc.signed_at).toLocaleString("es-MX")
+                        : "—"}
+                    </td>
+                    <td className="py-2.5 pr-4">
+                      <Link
+                        href={`/documents/${doc.verification_uuid}`}
+                        className="font-medium text-[#0284C7] underline hover:text-[#0369A1]"
+                      >
+                        Detalle y evidencia
+                      </Link>
+                    </td>
+                    <td className="py-2.5 text-right">
+                      {!doc.purged_at && (
+                        showDocTrash ? (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await restoreTenantDocument(doc.document_id);
+                              await loadAll();
+                            }}
+                            className="rounded border border-slate-300 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                          >
+                            Restaurar
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await trashTenantDocument(doc.document_id);
+                              await loadAll();
+                            }}
+                            className="rounded border border-rose-200 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
+                          >
+                            Enviar a papelera
+                          </button>
+                        )
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <div className="grid gap-6 md:grid-cols-2">
+        <form
+          onSubmit={handleSaveSettings}
+          className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 shadow-xs"
+        >
+          <h2 className="text-base font-semibold text-slate-900">
+            Política de Custodia y Retención Automática (LFPDPPP)
+          </h2>
+
+          <label className="block space-y-1">
+            <span className="text-xs font-medium text-slate-700">
+              Nombre del Tenant / Empresa
+            </span>
+            <input
+              type="text"
+              value={tenantName}
+              onChange={(e) => setTenantName(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+            />
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-xs font-medium text-slate-700">
+              Tipo de repositorio / custodia
+            </span>
+            <select
+              value={custodyMode}
+              onChange={(e) =>
+                setCustodyMode(e.target.value as "FIDESIGN_GCS" | "CLIENT_OWN_REPO")
+              }
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+            >
+              <option value="FIDESIGN_GCS">
+                Custodia cifrada en FideSign (purga automática al vencer plazo)
+              </option>
+              <option value="CLIENT_OWN_REPO">
+                Repositorio propio del Cliente (Efímero 0 días — responsabilidad del cliente)
+              </option>
+            </select>
+          </label>
+
+          {custodyMode === "CLIENT_OWN_REPO" ? (
+            <div className="rounded-lg border border-sky-200 bg-sky-50 p-3 text-[11px] text-sky-900">
+              En modo <strong>Repositorio del Cliente</strong>, FideSign purga los binarios automáticamente tras su entrega (0 días) y delega la custodia legal y LFPDPPP al cliente, conservando solo hashes SHA-256.
+            </div>
+          ) : (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block space-y-1">
+                <span className="text-xs font-medium text-slate-700">
+                  Retención de PDFs binarios
+                </span>
+                <select
+                  value={retentionValue}
+                  onChange={(e) => setRetentionValue(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                >
+                  <option value="0">Efímero (0 días — solo hashes)</option>
+                  <option value="30">30 días (descarga oportuna requerida)</option>
+                  <option value="90">90 días (recomendado)</option>
+                  <option value="365">365 días (1 año)</option>
+                  <option value="1825">5 años (prescripción ampliada)</option>
+                  <option value="null">Indefinida</option>
+                </select>
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-xs font-medium text-slate-700">
+                  Retención de evidencia KYC (INE/Selfie)
+                </span>
+                <select
+                  value={String(kycRetentionDays)}
+                  onChange={(e) => setKycRetentionDays(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                >
+                  <option value="0">0 días (solo hash en bitácora)</option>
+                  <option value="30">30 días</option>
+                  <option value="90">90 días (recomendado LFPDPPP)</option>
+                  <option value="365">365 días</option>
+                </select>
+              </label>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="submit"
+              disabled={savingSettings}
+              className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800"
+            >
+              {savingSettings ? "Guardando..." : "Guardar configuración"}
+            </button>
+            <button
+              type="button"
+              disabled={purging}
+              onClick={async () => {
+                setPurging(true);
+                setSettingsSavedMsg(null);
+                try {
+                  const res = await purgeTenantExpiredFiles();
+                  setSettingsSavedMsg(
+                    `Purga ejecutada: ${res.documents_purged} doc(s) y ${res.workflows_purged} flujo(s) purgados.`
+                  );
+                } catch (err) {
+                  setActionError(err instanceof Error ? err.message : "Error al purgar.");
+                } finally {
+                  setPurging(false);
+                }
+              }}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              {purging ? "Purgando..." : "Purgar expirados ahora"}
+            </button>
+          </div>
+
+          {settingsSavedMsg && (
+            <p className="text-xs text-emerald-700">{settingsSavedMsg}</p>
+          )}
+        </form>
+
+        <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+          <h2 className="text-base font-semibold text-slate-900">
+            API Keys B2B (<code>X-API-Key</code>)
+          </h2>
+
+          <form onSubmit={handleCreateKey} className="flex gap-2">
+            <input
+              type="text"
+              value={newKeyName}
+              onChange={(e) => setNewKeyName(e.target.value)}
+              placeholder="Ej. ERP Producción"
+              className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+            />
+            <button
+              type="submit"
+              className="rounded-lg bg-slate-900 px-3 py-2 text-xs font-medium text-white hover:bg-slate-800"
+            >
+              Generar
+            </button>
+          </form>
+
+          {createdKey && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
+              <p className="font-semibold">
+                Copia tu API Key ahora (no se volverá a mostrar):
+              </p>
+              <p className="mt-1 break-all font-mono text-[11px]">
+                {createdKey.secret_key}
+              </p>
+            </div>
+          )}
+
+          <div className="space-y-2">
+            {keys.map((k) => (
+              <div
+                key={k.id}
+                className="flex items-center justify-between rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-xs"
+              >
+                <div>
+                  <span className="font-medium text-slate-900">{k.name}</span>{" "}
+                  <span className="font-mono text-slate-500">{k.prefix}...</span>
+                  {!k.is_active && (
+                    <span className="ml-2 text-rose-600">(Revocada)</span>
+                  )}
+                </div>
+                {k.is_active && (
+                  <button
+                    type="button"
+                    onClick={() => handleRevokeKey(k.id)}
+                    className="text-rose-700 underline hover:text-rose-900"
+                  >
+                    Revocar
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      </div>
+
+      {/* Módulo: Políticas de Retención Post-Vencimiento por Tipo de Documento */}
+      <section className="space-y-4 rounded-[12px] border border-[#CBD5E1] bg-white p-6 shadow-xs">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="font-display text-base font-bold text-[#0F172A]">
+              Políticas de Retención por Tipo de Documento (Post-Vencimiento)
+            </h2>
+            <p className="mt-1 text-xs text-slate-600">
+              Los plazos legales (ej. 1–2 años laboral LFT, 3 años pagaré Art. 165 LGTOC, 5–10 años civil/mercantil)
+              corren <strong>después del vencimiento o terminación</strong> del documento. Valores predeterminados
+              basados en estándares nacionales (MX) e internacionales (ISO 15489, GDPR, SOX, GAFI).
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={savingPolicies}
+              onClick={async () => {
+                setSavingPolicies(true);
+                setPoliciesMsg(null);
+                try {
+                  const resetList = await resetRetentionPolicies();
+                  setPolicies(resetList);
+                  setPoliciesMsg("Políticas restauradas a valores legales predeterminados.");
+                } catch (err) {
+                  setActionError(err instanceof Error ? err.message : "No se pudieron restaurar.");
+                } finally {
+                  setSavingPolicies(false);
+                }
+              }}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              Restaurar predeterminados
+            </button>
+            <button
+              type="button"
+              disabled={savingPolicies}
+              onClick={async () => {
+                setSavingPolicies(true);
+                setPoliciesMsg(null);
+                setActionError(null);
+                try {
+                  const updated = await updateRetentionPolicies(
+                    policies.map((p) => ({
+                      doc_category: p.doc_category,
+                      retention_after_expiry_days: p.retention_after_expiry_days,
+                      auto_action: p.auto_action,
+                    }))
+                  );
+                  setPolicies(updated);
+                  setPoliciesMsg("Políticas de retención post-vencimiento guardadas.");
+                } catch (err) {
+                  setActionError(err instanceof Error ? err.message : "No se pudieron guardar las políticas.");
+                } finally {
+                  setSavingPolicies(false);
+                }
+              }}
+              className="rounded-lg bg-slate-900 px-4 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+            >
+              {savingPolicies ? "Guardando..." : "Guardar políticas"}
+            </button>
+          </div>
+        </div>
+
+        {policiesMsg && <p className="text-xs font-medium text-emerald-700">{policiesMsg}</p>}
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="border-b border-slate-200 text-slate-500">
+                <th className="py-2 pr-3">Tipo de Documento</th>
+                <th className="py-2 pr-3">Estándar / Base Legal</th>
+                <th className="py-2 pr-3">Retención Post-Vencimiento</th>
+                <th className="py-2">Acción al Vencer Plazo</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {policies.map((pol) => {
+                const selectVal =
+                  pol.retention_after_expiry_days === null
+                    ? "null"
+                    : String(pol.retention_after_expiry_days);
+                const presetValues = ["0", "90", "180", "365", "730", "1095", "1825", "2555", "3650", "null"];
+                const isCustomPreset = !presetValues.includes(selectVal);
+                return (
+                  <tr key={pol.doc_category} className="align-top">
+                    <td className="py-2.5 pr-3">
+                      <div className="font-semibold text-slate-900">{pol.name}</div>
+                      <div className="mt-0.5 text-[11px] text-slate-500">{pol.notes}</div>
+                    </td>
+                    <td className="py-2.5 pr-3 whitespace-nowrap">
+                      <div className="font-medium text-slate-800">{pol.standard_basis}</div>
+                      <span className="mt-0.5 inline-block rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
+                        {pol.scope}
+                      </span>
+                    </td>
+                    <td className="py-2.5 pr-3">
+                      <select
+                        value={isCustomPreset ? "custom" : selectVal}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          if (v === "custom") return;
+                          const nextDays = v === "null" ? null : Number(v);
+                          setPolicies((prev) =>
+                            prev.map((item) =>
+                              item.doc_category === pol.doc_category
+                                ? { ...item, retention_after_expiry_days: nextDays }
+                                : item
+                            )
+                          );
+                        }}
+                        className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900"
+                      >
+                        <option value="0">0 días (Efímero post-vencimiento)</option>
+                        <option value="90">90 días (3 meses)</option>
+                        <option value="180">180 días (6 meses)</option>
+                        <option value="365">365 días (1 año)</option>
+                        <option value="730">730 días (2 años)</option>
+                        <option value="1095">1,095 días (3 años)</option>
+                        <option value="1825">1,825 días (5 años)</option>
+                        <option value="2555">2,555 días (7 años)</option>
+                        <option value="3650">3,650 días (10 años)</option>
+                        <option value="null">Indefinida</option>
+                        {isCustomPreset && (
+                          <option value="custom">{pol.retention_after_expiry_days} días (personalizado)</option>
+                        )}
+                      </select>
+                      <div className="mt-1 text-[10px] text-slate-400">
+                        Predeterminado:{" "}
+                        {pol.default_after_expiry_days === null
+                          ? "Indefinida"
+                          : `${pol.default_after_expiry_days} días`}
+                      </div>
+                    </td>
+                    <td className="py-2.5">
+                      <select
+                        value={pol.auto_action}
+                        onChange={(e) => {
+                          const act = e.target.value as "MOVE_TO_TRASH" | "AUTO_PURGE";
+                          setPolicies((prev) =>
+                            prev.map((item) =>
+                              item.doc_category === pol.doc_category
+                                ? { ...item, auto_action: act }
+                                : item
+                            )
+                          );
+                        }}
+                        className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900"
+                      >
+                        <option value="MOVE_TO_TRASH">Enviar a Papelera</option>
+                        <option value="AUTO_PURGE">Purga automática (+ Acta)</option>
+                      </select>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Actas de Borrado Irrecuperable */}
+      <section className="space-y-3 rounded-[12px] border border-[#CBD5E1] bg-white p-6 shadow-xs">
+        <h2 className="font-display text-base font-bold text-[#0F172A]">
+          Actas de Borrado Definitivo e Irrecuperable ({deletionCerts.length})
+        </h2>
+        <p className="text-xs text-slate-600">
+          Cada vaciado de papelera o purga definitiva emite un acta foliada con el método criptográfico/físico
+          aplicado y las huellas SHA-256 de los archivos destruidos para auditorías LFPDPPP e ISO 27001.
+        </p>
+        {deletionCerts.length === 0 ? (
+          <p className="text-xs text-slate-500">Aún no se han emitido actas de borrado en este tenant.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 text-slate-500">
+                  <th className="py-2 pr-4">Folio</th>
+                  <th className="py-2 pr-4">Fecha</th>
+                  <th className="py-2 pr-4">Ámbito / Método</th>
+                  <th className="py-2 pr-4">Archivos</th>
+                  <th className="py-2 text-right">Acta PDF</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {deletionCerts.map((cert) => (
+                  <tr key={cert.id}>
+                    <td className="py-2.5 pr-4 font-mono font-semibold text-slate-900">
+                      {cert.folio}
+                    </td>
+                    <td className="py-2.5 pr-4 text-slate-600">
+                      {new Date(cert.created_at).toLocaleString("es-MX")}
+                    </td>
+                    <td className="py-2.5 pr-4 text-slate-600">
+                      <span className="font-semibold uppercase">{cert.scope}</span> — {cert.standard_reference}
+                    </td>
+                    <td className="py-2.5 pr-4 text-slate-600">{cert.total_files}</td>
+                    <td className="py-2.5 text-right">
+                      <button
+                        type="button"
+                        onClick={() => downloadDeletionCertificatePdf(cert.id, cert.folio)}
+                        className="rounded-lg border border-sky-300 bg-sky-50 px-3 py-1 text-[11px] font-semibold text-sky-800 hover:bg-sky-100"
+                      >
+                        Descargar Acta PDF
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+      </main>
+
+      {/* Modal Vaciar Papelera con Palabra Variable y Acta de Borrado */}
+      {(trashChallenge || lastCertificate) && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
+          {lastCertificate ? (
+            <div className="w-full max-w-md space-y-4 rounded-[12px] border border-emerald-300 bg-white p-6 shadow-lg">
+              <h3 className="font-display text-lg font-bold text-emerald-800">
+                Papelera vaciada — Borrado Irrecuperable
+              </h3>
+              <p className="text-xs leading-relaxed text-slate-700">
+                Se destruyeron definitivamente <strong>{lastCertificate.total_files}</strong> documento(s) y se generó el{" "}
+                <strong>Acta de Borrado</strong> folio{" "}
+                <code className="font-mono text-slate-900">{lastCertificate.folio}</code>.
+              </p>
+              <p className="rounded-lg bg-slate-50 p-2.5 font-mono text-[11px] text-slate-600">
+                Método: {lastCertificate.deletion_method}
+                <br />
+                SHA-256 Acta: {lastCertificate.certificate_sha256.slice(0, 28)}...
+              </p>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setLastCertificate(null)}
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700"
+                >
+                  Cerrar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => downloadDeletionCertificatePdf(lastCertificate.id, lastCertificate.folio)}
+                  className="rounded-lg bg-sky-700 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-800"
+                >
+                  Descargar Acta de Borrado (PDF)
+                </button>
+              </div>
+            </div>
+          ) : trashChallenge ? (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setEmptyingTrash(true);
+                setActionError(null);
+                try {
+                  const res = await emptyDocumentsTrash(trashConfirmInput);
+                  setTrashChallenge(null);
+                  setTrashConfirmInput("");
+                  setLastCertificate(res.certificate);
+                  await loadAll();
+                } catch (err) {
+                  setActionError(err instanceof Error ? err.message : "No se pudo vaciar la papelera.");
+                } finally {
+                  setEmptyingTrash(false);
+                }
+              }}
+              className="w-full max-w-md space-y-4 rounded-[12px] border border-[#DC2626]/40 bg-white p-6 shadow-lg"
+            >
+              <h3 className="font-display text-lg font-bold text-[#DC2626]">
+                Vaciar Papelera Definitivamente
+              </h3>
+              <p className="text-xs leading-relaxed text-slate-700">
+                Vas a destruir físicamente los <strong>{trashedDocs.length}</strong> documento(s) en papelera. Esta acción es{" "}
+                <strong>irrecuperable</strong> y generará un <strong>Acta de Borrado PDF</strong> con el método aplicado.
+              </p>
+              <label className="block space-y-1.5 text-xs">
+                <span className="font-semibold text-slate-900">
+                  Introduce la palabra variable{" "}
+                  <code className="rounded bg-rose-50 px-1.5 py-0.5 font-mono text-[#DC2626]">
+                    {trashChallenge.challenge_word}
+                  </code>{" "}
+                  para continuar:
+                </span>
+                <input
+                  type="text"
+                  required
+                  value={trashConfirmInput}
+                  onChange={(e) => setTrashConfirmInput(e.target.value)}
+                  placeholder={trashChallenge.challenge_word}
+                  className="w-full rounded-[10px] border border-[#CBD5E1] px-3 py-2 font-mono text-xs uppercase outline-none focus:border-[#DC2626]"
+                />
+              </label>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTrashChallenge(null);
+                    setTrashConfirmInput("");
+                  }}
+                  className="rounded-[10px] border border-[#CBD5E1] px-4 py-2 text-xs font-semibold text-slate-700"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={
+                    emptyingTrash ||
+                    trashConfirmInput.trim().toUpperCase() !== trashChallenge.challenge_word
+                  }
+                  className="rounded-[10px] bg-[#DC2626] px-4 py-2 text-xs font-semibold text-white disabled:bg-slate-300"
+                >
+                  {emptyingTrash ? "Destruyendo..." : "Vaciar Papelera y Emitir Acta"}
+                </button>
+              </div>
+            </form>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+}

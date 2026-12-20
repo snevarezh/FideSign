@@ -1,0 +1,37 @@
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap");
+@import "tailwindcss";
+
+@theme {
+  --color-brand-obsidian: #0F172A;
+  --color-brand-cyan: #0284C7;
+  --color-brand-sky: #38BDF8;
+  --color-brand-cobalt: #1E3A8A;
+  --color-brand-slate: #334155;
+  --color-surface-canvas: #F8FAFC;
+  --color-surface-ice: #E0F2FE;
+  --color-border-neutral: #CBD5E1;
+  --color-status-valid: #059669;
+  --color-status-pending: #D97706;
+  --color-status-revoked: #DC2626;
+  --color-trust-indigo: #4F46E5;
+  --radius-card: 0.75rem;
+  --radius-btn: 0.625rem;
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-display: "Plus Jakarta Sans", "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Consolas", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:root {
+  color-scheme: light;
+}
+
+body {
+  background-color: #F8FAFC;
+  color: #0F172A;
+  font-family: var(--font-sans);
+}
+
+h1, h2, h3, .font-display {
+  font-family: var(--font-display);
+  letter-spacing: -0.02em;
+}

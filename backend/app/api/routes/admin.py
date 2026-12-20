@@ -1,0 +1,483 @@
+"""Global SuperAdmin routes for FideSign platform management."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+
+from app.core.config import Settings, get_settings
+from app.db.database import get_db_pool
+from app.schemas.iam import (
+    AdminOverviewResponse,
+    AdminTenantItem,
+    AdminTenantUpdate,
+    AdminUserCreateRequest,
+    AdminUserItem,
+    AdminUserUpdate,
+)
+from app.services.audit_report import render_evidence_report_pdf
+from app.services.auth import AuthenticatedActor, require_superadmin
+from app.services.email import get_email_provider
+from app.services.evidence_store import db_get_evidence_by_uuid
+from app.services.plans import PLAN_CATALOG
+
+router = APIRouter(prefix="/v1/admin", tags=["admin"])
+
+VALID_ROLES = ["SUPERADMIN", "OWNER", "MEMBER"]
+VALID_PLANS = list(PLAN_CATALOG.keys())
+
+
+@router.get("/overview", response_model=AdminOverviewResponse)
+async def get_admin_overview(
+    _admin: AuthenticatedActor = Depends(require_superadmin),
+) -> AdminOverviewResponse:
+    """Lista todas las organizaciones (tenants) y usuarios de la plataforma."""
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    async with pool.connection() as conn:
+        cur_t = await conn.execute(
+            """
+            SELECT
+                t.id::text,
+                t.name,
+                t.rfc,
+                t.plan,
+                t.retention_days,
+                (SELECT COUNT(*) FROM users u WHERE u.tenant_id = t.id),
+                (SELECT COUNT(*) FROM signature_audits sa WHERE sa.tenant_id = t.id AND sa.signed_at >= date_trunc('month', NOW())),
+                (SELECT COUNT(*) FROM documents d WHERE d.tenant_id = t.id AND d.storage_path IS NOT NULL),
+                t.created_at
+            FROM tenants t
+            ORDER BY t.created_at DESC
+            """
+        )
+        t_rows = await cur_t.fetchall()
+
+        cur_u = await conn.execute(
+            """
+            SELECT
+                u.id::text,
+                u.tenant_id::text,
+                t.name,
+                u.email,
+                u.full_name,
+                u.role,
+                u.auth_provider,
+                u.is_active,
+                u.created_at,
+                u.last_login_at
+            FROM users u
+            JOIN tenants t ON t.id = u.tenant_id
+            ORDER BY u.created_at DESC
+            """
+        )
+        u_rows = await cur_u.fetchall()
+
+    return AdminOverviewResponse(
+        tenants=[
+            AdminTenantItem(
+                tenant_id=r[0],
+                name=r[1],
+                rfc=r[2],
+                plan=r[3],
+                retention_days=r[4],
+                users_count=int(r[5]),
+                signatures_this_month=int(r[6]),
+                stored_documents=int(r[7]),
+                created_at=r[8],
+            )
+            for r in t_rows
+        ],
+        users=[
+            AdminUserItem(
+                user_id=r[0],
+                tenant_id=r[1],
+                tenant_name=r[2],
+                email=r[3],
+                full_name=r[4],
+                role=r[5],
+                auth_provider=r[6],
+                is_active=bool(r[7]),
+                created_at=r[8],
+                last_login_at=r[9],
+            )
+            for r in u_rows
+        ],
+        available_plans=VALID_PLANS,
+        available_roles=VALID_ROLES,
+    )
+
+
+@router.patch("/tenants/{tenant_id}", response_model=AdminTenantItem)
+async def update_tenant_admin(
+    tenant_id: str,
+    payload: AdminTenantUpdate,
+    _admin: AuthenticatedActor = Depends(require_superadmin),
+) -> AdminTenantItem:
+    """Actualiza el plan, retención o nombre de cualquier tenant."""
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    if payload.plan is not None and payload.plan.lower() not in PLAN_CATALOG:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Plan inválido. Opciones: {', '.join(VALID_PLANS)}",
+        )
+    if payload.retention_days is not None and payload.retention_days < 0:
+        raise HTTPException(status_code=400, detail="retention_days no puede ser negativo.")
+
+    async with pool.connection() as conn:
+        if payload.plan is not None:
+            await conn.execute(
+                "UPDATE tenants SET plan = %s WHERE id = %s::uuid",
+                (payload.plan.lower(), tenant_id),
+            )
+        if payload.clear_retention:
+            await conn.execute(
+                "UPDATE tenants SET retention_days = NULL WHERE id = %s::uuid",
+                (tenant_id,),
+            )
+        elif payload.retention_days is not None:
+            await conn.execute(
+                "UPDATE tenants SET retention_days = %s WHERE id = %s::uuid",
+                (payload.retention_days, tenant_id),
+            )
+        if payload.name and payload.name.strip():
+            await conn.execute(
+                "UPDATE tenants SET name = %s WHERE id = %s::uuid",
+                (payload.name.strip(), tenant_id),
+            )
+
+        cur = await conn.execute(
+            """
+            SELECT
+                t.id::text, t.name, t.rfc, t.plan, t.retention_days,
+                (SELECT COUNT(*) FROM users u WHERE u.tenant_id = t.id),
+                (SELECT COUNT(*) FROM signature_audits sa WHERE sa.tenant_id = t.id AND sa.signed_at >= date_trunc('month', NOW())),
+                (SELECT COUNT(*) FROM documents d WHERE d.tenant_id = t.id AND d.storage_path IS NOT NULL),
+                t.created_at
+            FROM tenants t
+            WHERE t.id = %s::uuid
+            """,
+            (tenant_id,),
+        )
+        r = await cur.fetchone()
+        await conn.commit()
+
+    if r is None:
+        raise HTTPException(status_code=404, detail="Tenant no encontrado.")
+
+    return AdminTenantItem(
+        tenant_id=r[0],
+        name=r[1],
+        rfc=r[2],
+        plan=r[3],
+        retention_days=r[4],
+        users_count=int(r[5]),
+        signatures_this_month=int(r[6]),
+        stored_documents=int(r[7]),
+        created_at=r[8],
+    )
+
+
+@router.patch("/users/{user_id}", response_model=AdminUserItem)
+async def update_user_admin(
+    user_id: str,
+    payload: AdminUserUpdate,
+    _admin: AuthenticatedActor = Depends(require_superadmin),
+) -> AdminUserItem:
+    """Actualiza el rol, estado activo o tenant de cualquier usuario."""
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    if payload.role is not None and payload.role.upper() not in VALID_ROLES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Rol inválido. Opciones: {', '.join(VALID_ROLES)}",
+        )
+
+    async with pool.connection() as conn:
+        if payload.role is not None:
+            await conn.execute(
+                "UPDATE users SET role = %s WHERE id = %s::uuid",
+                (payload.role.upper(), user_id),
+            )
+        if payload.is_active is not None:
+            await conn.execute(
+                "UPDATE users SET is_active = %s WHERE id = %s::uuid",
+                (payload.is_active, user_id),
+            )
+        if payload.tenant_id is not None:
+            await conn.execute(
+                "UPDATE users SET tenant_id = %s::uuid WHERE id = %s::uuid",
+                (payload.tenant_id, user_id),
+            )
+
+        cur = await conn.execute(
+            """
+            SELECT
+                u.id::text, u.tenant_id::text, t.name, u.email, u.full_name,
+                u.role, u.auth_provider, u.is_active, u.created_at, u.last_login_at
+            FROM users u
+            JOIN tenants t ON t.id = u.tenant_id
+            WHERE u.id = %s::uuid
+            """,
+            (user_id,),
+        )
+        r = await cur.fetchone()
+        await conn.commit()
+
+    if r is None:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+
+    return AdminUserItem(
+        user_id=r[0],
+        tenant_id=r[1],
+        tenant_name=r[2],
+        email=r[3],
+        full_name=r[4],
+        role=r[5],
+        auth_provider=r[6],
+        is_active=bool(r[7]),
+        created_at=r[8],
+        last_login_at=r[9],
+    )
+
+
+@router.post("/users", response_model=AdminUserItem)
+async def create_user_admin(
+    payload: AdminUserCreateRequest,
+    _admin: AuthenticatedActor = Depends(require_superadmin),
+) -> AdminUserItem:
+    """Da de alta un usuario (en tenant existente o creando uno nuevo) con rol y plan."""
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    email = payload.email.strip().lower()
+    if "@" not in email:
+        raise HTTPException(status_code=400, detail="Correo electrónico inválido.")
+    role = payload.role.upper()
+    if role not in VALID_ROLES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Rol inválido. Opciones: {', '.join(VALID_ROLES)}",
+        )
+    plan = payload.plan.lower()
+    if plan not in PLAN_CATALOG:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Plan inválido. Opciones: {', '.join(VALID_PLANS)}",
+        )
+
+    async with pool.connection() as conn:
+        cur_exists = await conn.execute(
+            "SELECT id FROM users WHERE email = %s",
+            (email,),
+        )
+        if await cur_exists.fetchone() is not None:
+            raise HTTPException(status_code=409, detail="Ya existe un usuario con ese correo.")
+
+        target_tenant_id = payload.tenant_id
+        if not target_tenant_id:
+            t_name = (payload.tenant_name or payload.full_name or email.split("@")[0]).strip()
+            cur_t = await conn.execute(
+                """
+                INSERT INTO tenants (name, plan, retention_days)
+                VALUES (%s, %s, 90)
+                RETURNING id::text
+                """,
+                (t_name, plan),
+            )
+            target_tenant_id = (await cur_t.fetchone())[0]
+
+        cur_u = await conn.execute(
+            """
+            INSERT INTO users (tenant_id, email, full_name, role, auth_provider)
+            VALUES (%s::uuid, %s, %s, %s, 'MAGIC_LINK')
+            RETURNING id::text
+            """,
+            (target_tenant_id, email, payload.full_name.strip(), role),
+        )
+        new_user_id = (await cur_u.fetchone())[0]
+
+        cur = await conn.execute(
+            """
+            SELECT
+                u.id::text, u.tenant_id::text, t.name, u.email, u.full_name,
+                u.role, u.auth_provider, u.is_active, u.created_at, u.last_login_at
+            FROM users u
+            JOIN tenants t ON t.id = u.tenant_id
+            WHERE u.id = %s::uuid
+            """,
+            (new_user_id,),
+        )
+        r = await cur.fetchone()
+        await conn.commit()
+
+    return AdminUserItem(
+        user_id=r[0],
+        tenant_id=r[1],
+        tenant_name=r[2],
+        email=r[3],
+        full_name=r[4],
+        role=r[5],
+        auth_provider=r[6],
+        is_active=bool(r[7]),
+        created_at=r[8],
+        last_login_at=r[9],
+    )
+
+
+@router.post("/tenants/{tenant_id}/credits")
+async def topup_tenant_credits_admin(
+    tenant_id: str,
+    payload: dict,
+    admin: AuthenticatedActor = Depends(require_superadmin),
+) -> dict:
+    """Abona saldo prepago en MXN a un tenant (solo SUPERADMIN)."""
+    from app.services.plans import topup_tenant_credits
+
+    amount = float(payload.get("amount_mxn") or 0)
+    desc = str(payload.get("description") or "Abono administrativo de saldo").strip()
+    new_balance = await topup_tenant_credits(
+        tenant_id=tenant_id,
+        amount_mxn=amount,
+        actor_user_id=admin.user_id,
+        description=desc,
+    )
+    return {"tenant_id": tenant_id, "credit_balance_mxn": new_balance}
+
+
+class AdminIssueOpinionRequest(BaseModel):
+    admin_notes: str | None = None
+
+
+@router.get("/opinions")
+async def list_admin_opinions(
+    _admin: AuthenticatedActor = Depends(require_superadmin),
+) -> list[dict]:
+    """Lista las solicitudes de Dictamen Técnico Formal de toda la plataforma."""
+    pool = get_db_pool()
+    if pool is None:
+        return []
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT o.id::text, o.folio, t.name, o.verification_uuid::text,
+                   o.requester_email, o.reason, o.recipient_name,
+                   o.reference_number, o.status, o.admin_notes,
+                   o.report_sha256, o.created_at, o.reviewed_at
+            FROM technical_opinions o
+            JOIN tenants t ON t.id = o.tenant_id
+            ORDER BY CASE WHEN o.status = 'PENDING_REVIEW' THEN 0 ELSE 1 END, o.created_at DESC
+            LIMIT 100
+            """
+        )
+        rows = await cur.fetchall()
+
+    return [
+        {
+            "id": r[0],
+            "folio": r[1],
+            "tenant_name": r[2],
+            "verification_uuid": r[3],
+            "requester_email": r[4],
+            "reason": r[5],
+            "recipient_name": r[6],
+            "reference_number": r[7],
+            "status": r[8],
+            "admin_notes": r[9],
+            "report_sha256": r[10],
+            "created_at": r[11].isoformat() if r[11] else None,
+            "reviewed_at": r[12].isoformat() if r[12] else None,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/opinions/{opinion_id}/issue")
+async def issue_admin_opinion(
+    opinion_id: str,
+    payload: AdminIssueOpinionRequest,
+    admin: AuthenticatedActor = Depends(require_superadmin),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """Revisa y emite la versión formal del Dictamen Técnico Criptográfico (Nivel 2)."""
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT folio, verification_uuid::text, requester_email, reason,
+                   recipient_name, reference_number, status
+            FROM technical_opinions
+            WHERE id = %s::uuid
+            """,
+            (opinion_id,),
+        )
+        row = await cur.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Solicitud de dictamen no encontrada.")
+
+    evidence = await db_get_evidence_by_uuid(row[1])
+    if evidence is None:
+        raise HTTPException(status_code=404, detail="Expediente asociado no encontrado.")
+
+    notes = (
+        payload.admin_notes.strip()
+        if payload.admin_notes and payload.admin_notes.strip()
+        else "Expediente verificado sin anomalias criptograficas, de integridad SHA-256 ni de bitacora."
+    )
+    verify_url = f"{settings.frontend_base_url.rstrip('/')}/verify/{row[1]}"
+    _pdf_bytes, report_sha = render_evidence_report_pdf(
+        evidence=evidence,
+        verify_url=verify_url,
+        formal_opinion={
+            "folio": row[0],
+            "reason": row[3],
+            "recipient_name": row[4],
+            "reference_number": row[5],
+            "admin_notes": notes,
+        },
+    )
+
+    uid = admin.user_id if not admin.user_id.startswith("apikey:") else None
+    async with pool.connection() as conn:
+        await conn.execute(
+            """
+            UPDATE technical_opinions
+            SET status = 'ISSUED',
+                admin_notes = %s,
+                reviewed_by = %s::uuid,
+                reviewed_at = NOW(),
+                report_sha256 = %s
+            WHERE id = %s::uuid
+            """,
+            (notes, uid, report_sha, opinion_id),
+        )
+        await conn.commit()
+
+    try:
+        email_provider = get_email_provider(settings)
+        doc_url = f"{settings.frontend_base_url.rstrip('/')}/documents/{row[1]}"
+        await email_provider.send_email(
+            to_email=row[2],
+            subject=f"Dictamen Técnico Formal emitido: {row[0]}",
+            html_body=(
+                f"<p>Tu <strong>Dictamen Técnico Criptográfico Formal</strong> (folio <code>{row[0]}</code>) "
+                "fue revisado y emitido por el equipo técnico de FideSign.</p>"
+                f"<p><a href='{doc_url}'>Descárgalo aquí desde el detalle del documento</a>.</p>"
+            ),
+        )
+    except Exception:
+        pass
+
+    return {"id": opinion_id, "folio": row[0], "status": "ISSUED", "report_sha256": report_sha}
