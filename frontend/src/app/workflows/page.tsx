@@ -1113,7 +1113,7 @@ export default function WorkflowsPage() {
                                   Firma Simple (OTP + Trazo)
                                 </option>
                                 <option value="SIMPLE_KYC">
-                                  Firma Simple + INE / Licencia + Selfie
+                                  Firma Simple (OTP) + INE / Licencia + Selfie
                                 </option>
                               </select>
                             </div>

@@ -26,6 +26,10 @@ interface PdfVisualPlacerProps {
   ) => void;
 }
 
+const MIN_BOX_W = 148;
+const MAX_BOX_W = 340;
+const STAMP_ASPECT = 220 / 860; // Mantiene proporción exacta de texto + QR sin deformar
+
 const COLORS = [
   { border: "border-sky-600", bg: "bg-sky-500/15", text: "text-sky-900", chip: "bg-sky-600" },
   { border: "border-emerald-600", bg: "bg-emerald-500/15", text: "text-emerald-900", chip: "bg-emerald-600" },
@@ -47,6 +51,7 @@ export function PdfVisualPlacer({
   });
   const [pageBlobUrl, setPageBlobUrl] = useState<string | null>(null);
   const [activeKey, setActiveKey] = useState<string>(signers[0]?.key || "");
+  const [widthsByKey, setWidthsByKey] = useState<Record<string, number>>({});
   const overlayRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -118,6 +123,34 @@ export function PdfVisualPlacer({
     [signers, activeKey]
   );
 
+  const getBoxWidth = (s: PlacedSignerItem | undefined): number => {
+    if (!s) return 210;
+    if (widthsByKey[s.key]) return widthsByKey[s.key];
+    if (s.box) return Math.min(MAX_BOX_W, Math.max(MIN_BOX_W, Math.round(s.box.x2 - s.box.x1)));
+    return s.method === "EFIRMA_SAT" ? 240 : 210;
+  };
+
+  const applyNewWidth = (newW: number) => {
+    if (!activeSigner) return;
+    const clampedW = Math.min(MAX_BOX_W, Math.max(MIN_BOX_W, Math.round(newW)));
+    const newH = Math.max(38, Math.round(clampedW * STAMP_ASPECT));
+    setWidthsByKey((prev) => ({ ...prev, [activeSigner.key]: clampedW }));
+
+    if (activeSigner.box) {
+      const cx = (activeSigner.box.x1 + activeSigner.box.x2) / 2;
+      const cy = (activeSigner.box.y1 + activeSigner.box.y2) / 2;
+      const x1 = Math.max(12, Math.min(pageDims.width - clampedW - 12, cx - clampedW / 2));
+      const y1 = Math.max(24, Math.min(pageDims.height - newH - 12, cy - newH / 2));
+      onChangeBox(activeSigner.key, {
+        page: activeSigner.box.page,
+        x1: Math.round(x1),
+        y1: Math.round(y1),
+        x2: Math.round(x1 + clampedW),
+        y2: Math.round(y1 + newH),
+      });
+    }
+  };
+
   const handleOverlayClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!overlayRef.current || !activeSigner) return;
     const rect = overlayRef.current.getBoundingClientRect();
@@ -126,8 +159,8 @@ export function PdfVisualPlacer({
     const normX = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
     const normY = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
 
-    const boxW = activeSigner.method === "EFIRMA_SAT" ? 280 : 230;
-    const boxH = 68;
+    const boxW = getBoxWidth(activeSigner);
+    const boxH = Math.max(38, Math.round(boxW * STAMP_ASPECT));
 
     const clickPdfX = normX * pageDims.width;
     const clickPdfY = (1 - normY) * pageDims.height;
@@ -209,6 +242,63 @@ export function PdfVisualPlacer({
           );
         })}
       </div>
+
+      {/* Control de tamaño con mínimo legible */}
+      {activeSigner && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[#E2E8F0] bg-white px-3 py-2 text-[11px]">
+          <div className="flex items-center gap-2">
+            <span className="font-semibold text-[#0F172A]">Tamaño del sello:</span>
+            <button
+              type="button"
+              onClick={() => applyNewWidth(155)}
+              className={`rounded border px-2 py-0.5 font-medium ${
+                getBoxWidth(activeSigner) <= 170
+                  ? "border-[#0284C7] bg-[#E0F2FE] text-[#0F172A]"
+                  : "border-[#CBD5E1] text-[#334155]"
+              }`}
+            >
+              Compacto
+            </button>
+            <button
+              type="button"
+              onClick={() => applyNewWidth(210)}
+              className={`rounded border px-2 py-0.5 font-medium ${
+                getBoxWidth(activeSigner) > 170 && getBoxWidth(activeSigner) <= 235
+                  ? "border-[#0284C7] bg-[#E0F2FE] text-[#0F172A]"
+                  : "border-[#CBD5E1] text-[#334155]"
+              }`}
+            >
+              Mediano
+            </button>
+            <button
+              type="button"
+              onClick={() => applyNewWidth(280)}
+              className={`rounded border px-2 py-0.5 font-medium ${
+                getBoxWidth(activeSigner) > 235
+                  ? "border-[#0284C7] bg-[#E0F2FE] text-[#0F172A]"
+                  : "border-[#CBD5E1] text-[#334155]"
+              }`}
+            >
+              Estándar
+            </button>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              type="range"
+              min={MIN_BOX_W}
+              max={MAX_BOX_W}
+              step={4}
+              value={getBoxWidth(activeSigner)}
+              onChange={(e) => applyNewWidth(Number(e.target.value))}
+              className="w-28 accent-[#0284C7]"
+            />
+            <span className="font-mono text-[10px] text-[#475569]">
+              {getBoxWidth(activeSigner)}×{Math.max(38, Math.round(getBoxWidth(activeSigner) * STAMP_ASPECT))} pt
+              {" "}({(getBoxWidth(activeSigner) * 0.03527).toFixed(1)} cm)
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Lienzo PDF con overlay interactivo */}
       <div className="mx-auto max-w-[680px]">

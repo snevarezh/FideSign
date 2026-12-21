@@ -1258,7 +1258,7 @@ export default function SignDocumentsPage() {
                                   >
                                     <option value="EFIRMA_SAT">e.firma (SAT)</option>
                                     <option value="SIMPLE_SIGNATURE">Firma Simple (OTP)</option>
-                                    <option value="SIMPLE_KYC">Firma Simple + INE / Licencia + Selfie</option>
+                                    <option value="SIMPLE_KYC">Firma Simple (OTP) + INE / Licencia + Selfie</option>
                                   </select>
                                   {(steps.length > 1 || st.signers.length > 1) && (
                                     <button
