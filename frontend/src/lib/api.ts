@@ -1609,7 +1609,7 @@ export interface RetentionPolicyItem {
 export interface TrashChallengeResponse {
   challenge_id: string;
   challenge_word: string;
-  scope: "documents" | "vault";
+  scope: "documents" | "vault" | "user_arco";
   expires_at: string;
 }
 
@@ -1691,7 +1691,7 @@ export async function restoreTenantDocument(docId: string): Promise<void> {
 }
 
 export async function requestTrashChallenge(
-  scope: "documents" | "vault"
+  scope: "documents" | "vault" | "user_arco"
 ): Promise<TrashChallengeResponse> {
   const response = await fetch(`${API_BASE_URL}/v1/tenant/trash/challenge?scope=${scope}`, {
     method: "POST",
@@ -1898,4 +1898,113 @@ export async function listMyPendingSignatures(): Promise<PendingInboxSignatureIt
   });
   if (!response.ok) return [];
   return response.json() as Promise<PendingInboxSignatureItem[]>;
+}
+
+// ---------------------------------------------------------------------------
+// Baja, Bloqueo Art. 26 LFPDPPP y Supresión de Usuarios con Acta
+// ---------------------------------------------------------------------------
+
+export interface TenantUserListItem {
+  user_id: string;
+  email: string;
+  full_name?: string | null;
+  role: string;
+  is_active: boolean;
+  lfpdppp_blocked_at?: string | null;
+  erased_at?: string | null;
+  created_at?: string | null;
+}
+
+export interface UserErasureAssessment {
+  user: {
+    user_id: string;
+    tenant_id: string;
+    email: string;
+    full_name?: string | null;
+    role: string;
+    is_active: boolean;
+    lfpdppp_blocked_at?: string | null;
+    erased_at?: string | null;
+  };
+  protected_documents: Array<{
+    workflow_id: string;
+    title: string;
+    status: string;
+    doc_category: string;
+    signature_method: string;
+    has_kyc_images: boolean;
+    kyc_id_type?: string | null;
+    retain_until: string;
+  }>;
+  kyc_images_count: number;
+  simple_signatures_count: number;
+  risk_level: "HIGH" | "LOW" | "NONE";
+  recommended_action: "BLOCK_LFPDPPP" | "SAFE_TO_ERASE";
+}
+
+export async function listTenantUsers(): Promise<TenantUserListItem[]> {
+  const response = await fetch(`${API_BASE_URL}/v1/tenant/users`, {
+    credentials: "include",
+    cache: "no-store",
+  });
+  if (!response.ok) return [];
+  return response.json() as Promise<TenantUserListItem[]>;
+}
+
+export async function getUserErasureAssessment(
+  userId: string,
+  adminScope = false
+): Promise<UserErasureAssessment> {
+  const prefix = adminScope ? "/v1/admin" : "/v1/tenant";
+  const response = await fetch(
+    `${API_BASE_URL}${prefix}/users/${encodeURIComponent(userId)}/erasure-assessment`,
+    { credentials: "include", cache: "no-store" }
+  );
+  if (!response.ok) {
+    const err = (await response.json().catch(() => null)) as { detail?: string } | null;
+    throw new Error(err?.detail || "No se pudo evaluar el riesgo de supresión.");
+  }
+  return response.json() as Promise<UserErasureAssessment>;
+}
+
+export async function blockUserLfpdppp(
+  userId: string,
+  adminScope = false
+): Promise<{ status: string; user_id: string }> {
+  const prefix = adminScope ? "/v1/admin" : "/v1/tenant";
+  const response = await fetch(
+    `${API_BASE_URL}${prefix}/users/${encodeURIComponent(userId)}/block`,
+    { method: "POST", credentials: "include" }
+  );
+  if (!response.ok) {
+    const err = (await response.json().catch(() => null)) as { detail?: string } | null;
+    throw new Error(err?.detail || "No se pudo aplicar el Bloqueo LFPDPPP.");
+  }
+  return response.json();
+}
+
+export async function eraseUserLfpdppp(
+  userId: string,
+  challengeWord: string,
+  earlyOverrideAcknowledged: boolean,
+  adminScope = false
+): Promise<{ status: string; user_id: string; certificate: DeletionCertificateItem }> {
+  const prefix = adminScope ? "/v1/admin" : "/v1/tenant";
+  const response = await fetch(
+    `${API_BASE_URL}${prefix}/users/${encodeURIComponent(userId)}/erase`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify({
+        challenge_word: challengeWord,
+        early_override_acknowledged: earlyOverrideAcknowledged,
+      }),
+    }
+  );
+  if (!response.ok) {
+    const err = (await response.json().catch(() => null)) as { detail?: string } | null;
+    throw new Error(err?.detail || "No se pudo completar la supresión del usuario.");
+  }
+  return response.json();
 }

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { SiteHeader } from "@/components/SiteHeader";
+import { UserErasureModal } from "@/components/UserErasureModal";
 import {
   AdminOverviewResponse,
   AdminTechnicalOpinionItem,
@@ -23,6 +24,7 @@ export default function AdminPage() {
   const [session, setSession] = useState<UserSession | null>(null);
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
   const [opinions, setOpinions] = useState<AdminTechnicalOpinionItem[]>([]);
+  const [erasureUserId, setErasureUserId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -357,17 +359,28 @@ export default function AdminPage() {
                           </select>
                         </td>
                         <td className="py-2.5">
-                          <button
-                            type="button"
-                            onClick={() => handleToggleActive(u.user_id, u.is_active)}
-                            className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                              u.is_active
-                                ? "bg-[#ECFDF5] text-[#059669]"
-                                : "bg-[#FEF2F2] text-[#DC2626]"
-                            }`}
-                          >
-                            {u.is_active ? "Activo" : "Suspendido"}
-                          </button>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleActive(u.user_id, u.is_active)}
+                              className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                                u.is_active
+                                  ? "bg-[#ECFDF5] text-[#059669]"
+                                  : "bg-[#FEF2F2] text-[#DC2626]"
+                              }`}
+                            >
+                              {u.is_active ? "Activo" : "Suspendido"}
+                            </button>
+                            {u.user_id !== session?.user_id && (
+                              <button
+                                type="button"
+                                onClick={() => setErasureUserId(u.user_id)}
+                                className="rounded-lg border border-rose-200 px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
+                              >
+                                Baja / LFPDPPP
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -469,6 +482,15 @@ export default function AdminPage() {
           </>
         )}
       </main>
+
+      {erasureUserId && (
+        <UserErasureModal
+          userId={erasureUserId}
+          adminScope={true}
+          onClose={() => setErasureUserId(null)}
+          onCompleted={loadAdmin}
+        />
+      )}
     </div>
   );
 }

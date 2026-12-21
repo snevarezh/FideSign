@@ -536,6 +536,10 @@ CREATE INDEX IF NOT EXISTS idx_signer_kyc_workflow ON signer_kyc_evidences(workf
 ALTER TABLE workflow_signers ADD COLUMN IF NOT EXISTS signer_capacity VARCHAR(120);
 ALTER TABLE workflow_signers ADD COLUMN IF NOT EXISTS invite_to_register BOOLEAN NOT NULL DEFAULT FALSE;
 
+-- Bloqueo Art. 26 LFPDPPP y supresión definitiva de titulares
+ALTER TABLE users ADD COLUMN IF NOT EXISTS lfpdppp_blocked_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS erased_at TIMESTAMPTZ;
+
 -- Solicitudes y emisión de Dictámenes Técnicos Criptográficos Formales (Nivel 2)
 CREATE TABLE IF NOT EXISTS technical_opinions (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

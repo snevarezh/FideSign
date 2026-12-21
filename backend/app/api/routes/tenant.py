@@ -32,6 +32,11 @@ from app.services.plans import require_feature
 from app.services.retention import run_retention_purge
 from app.services.retention_catalog import RETENTION_CATEGORIES, RETENTION_CATEGORY_MAP
 from app.services.storage import get_storage_provider
+from app.services.user_erasure import (
+    assess_user_erasure_risk,
+    block_user_lfpdppp,
+    erase_user_and_generate_certificate,
+)
 
 router = APIRouter(prefix="/v1/tenant", tags=["tenant"])
 
@@ -543,8 +548,8 @@ async def create_trash_challenge(
 ) -> TrashChallengeResponse:
     """Genera una palabra variable única (válida 10 min) para confirmar el vaciado definitivo de papelera."""
     _require_tenant_admin(actor)
-    if scope not in ("documents", "vault"):
-        raise HTTPException(status_code=400, detail="scope debe ser 'documents' o 'vault'.")
+    if scope not in ("documents", "vault", "user_arco"):
+        raise HTTPException(status_code=400, detail="scope debe ser 'documents', 'vault' o 'user_arco'.")
 
     pool = get_db_pool()
     if pool is None:
@@ -965,3 +970,151 @@ async def download_formal_opinion_pdf(
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{row[0]}.pdf"'},
     )
+
+
+# ---------------------------------------------------------------------------
+# Baja, Bloqueo Art. 26 LFPDPPP y Supresión de Usuarios con Acta
+# ---------------------------------------------------------------------------
+
+
+class UserEraseRequest(BaseModel):
+    challenge_word: str
+    early_override_acknowledged: bool = False
+
+
+@router.get("/users")
+async def list_tenant_users(
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> list[dict]:
+    """Lista los usuarios registrados del tenant para gestión LFPDPPP."""
+    _require_tenant_admin(actor)
+    pool = get_db_pool()
+    if pool is None:
+        return []
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT id::text, email, full_name, role, is_active,
+                   lfpdppp_blocked_at, erased_at, created_at
+            FROM users
+            WHERE tenant_id = %s::uuid
+            ORDER BY created_at DESC
+            LIMIT 100
+            """,
+            (actor.tenant_id,),
+        )
+        rows = await cur.fetchall()
+
+    return [
+        {
+            "user_id": r[0],
+            "email": r[1],
+            "full_name": r[2],
+            "role": r[3],
+            "is_active": bool(r[4]),
+            "lfpdppp_blocked_at": r[5].isoformat() if r[5] else None,
+            "erased_at": r[6].isoformat() if r[6] else None,
+            "created_at": r[7].isoformat() if r[7] else None,
+        }
+        for r in rows
+    ]
+
+
+@router.get("/users/{target_user_id}/erasure-assessment")
+async def get_tenant_user_erasure_assessment(
+    target_user_id: UUID,
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> dict:
+    """Evalúa documentos vigentes y políticas de retención antes de suprimir un usuario."""
+    _require_tenant_admin(actor)
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    async with pool.connection() as conn:
+        res = await assess_user_erasure_risk(
+            conn, target_user_id=str(target_user_id), tenant_id=actor.tenant_id
+        )
+    if res is None:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+    return res
+
+
+@router.post("/users/{target_user_id}/block")
+async def block_tenant_user_lfpdppp(
+    target_user_id: UUID,
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> dict:
+    """Aplica Bloqueo Art. 26 LFPDPPP conservando evidencia hasta concluir retención."""
+    _require_tenant_admin(actor)
+    if str(target_user_id) == actor.user_id:
+        raise HTTPException(status_code=400, detail="No puedes bloquear tu propia cuenta activa.")
+
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    async with pool.connection() as conn:
+        try:
+            return await block_user_lfpdppp(
+                conn, target_user_id=str(target_user_id), tenant_id=actor.tenant_id
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/users/{target_user_id}/erase")
+async def erase_tenant_user_lfpdppp(
+    target_user_id: UUID,
+    payload: UserEraseRequest,
+    actor: AuthenticatedActor = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """Destruye datos personales, trazos e imágenes INE/Selfie del usuario y emite Acta LFPDPPP."""
+    _require_tenant_admin(actor)
+    if str(target_user_id) == actor.user_id:
+        raise HTTPException(status_code=400, detail="No puedes suprimir tu propia cuenta activa.")
+
+    word = payload.challenge_word.strip().upper()
+    if not word:
+        raise HTTPException(status_code=400, detail="Debes escribir la palabra variable de confirmación.")
+
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    uid = actor.user_id if not actor.user_id.startswith("apikey:") else actor.tenant_id
+    async with pool.connection() as conn:
+        cur_ch = await conn.execute(
+            """
+            SELECT id::text FROM trash_challenges
+            WHERE tenant_id = %s::uuid AND user_id = %s::uuid
+              AND scope = 'user_arco' AND challenge_word = %s
+              AND used_at IS NULL AND expires_at > NOW()
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (actor.tenant_id, uid, word),
+        )
+        ch_row = await cur_ch.fetchone()
+        if ch_row is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Palabra variable incorrecta, ya utilizada o expirada.",
+            )
+        try:
+            res = await erase_user_and_generate_certificate(
+                conn,
+                target_user_id=str(target_user_id),
+                tenant_id=actor.tenant_id,
+                actor_user_id=actor.user_id,
+                actor_email=actor.email,
+                challenge_word=word,
+                early_override_acknowledged=payload.early_override_acknowledged,
+                settings=settings,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await conn.execute("UPDATE trash_challenges SET used_at = NOW() WHERE id = %s::uuid", (ch_row[0],))
+        await conn.commit()
+        return res

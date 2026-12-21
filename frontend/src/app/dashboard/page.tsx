@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { SiteHeader } from "@/components/SiteHeader";
+import { UserErasureModal } from "@/components/UserErasureModal";
 import {
   ApiKeyCreatedResponse,
   ApiKeyListItem,
@@ -18,6 +19,7 @@ import {
   listDeletionCertificates,
   listMyPendingSignatures,
   listTenantDocuments,
+  listTenantUsers,
   logoutSession,
   PendingInboxSignatureItem,
   purgeTenantExpiredFiles,
@@ -27,6 +29,7 @@ import {
   RetentionPolicyItem,
   revokeApiKey,
   TenantDocumentItem,
+  TenantUserListItem,
   TrashChallengeResponse,
   trashTenantDocument,
   updateRetentionPolicies,
@@ -40,6 +43,8 @@ export default function DashboardPage() {
   const [docs, setDocs] = useState<TenantDocumentItem[]>([]);
   const [trashedDocs, setTrashedDocs] = useState<TenantDocumentItem[]>([]);
   const [pendingInbox, setPendingInbox] = useState<PendingInboxSignatureItem[]>([]);
+  const [tenantUsers, setTenantUsers] = useState<TenantUserListItem[]>([]);
+  const [erasureUserId, setErasureUserId] = useState<string | null>(null);
   const [showDocTrash, setShowDocTrash] = useState(false);
   const [keys, setKeys] = useState<ApiKeyListItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -84,7 +89,7 @@ export default function DashboardPage() {
         : String(me.retention_days)
     );
 
-    const [docList, trashList, keyList, tSettings, policyList, certList, inboxList] = await Promise.all([
+    const [docList, trashList, keyList, tSettings, policyList, certList, inboxList, tUsers] = await Promise.all([
       listTenantDocuments(false),
       listTenantDocuments(true).catch(() => []),
       listApiKeys(),
@@ -92,6 +97,7 @@ export default function DashboardPage() {
       getRetentionPolicies().catch(() => []),
       listDeletionCertificates().catch(() => []),
       listMyPendingSignatures().catch(() => []),
+      listTenantUsers().catch(() => []),
     ]);
     setDocs(docList);
     setTrashedDocs(trashList);
@@ -99,6 +105,7 @@ export default function DashboardPage() {
     setPolicies(policyList);
     setDeletionCerts(certList);
     setPendingInbox(inboxList);
+    setTenantUsers(tUsers);
     if (tSettings) {
       setCustodyMode(tSettings.storage_custody_mode);
       setKycRetentionDays(tSettings.kyc_retention_days);
@@ -916,7 +923,81 @@ export default function DashboardPage() {
           </div>
         )}
       </section>
+
+      {/* Usuarios de la Empresa y Baja LFPDPPP */}
+      {tenantUsers.length > 0 && (
+        <section className="space-y-3 rounded-[12px] border border-[#CBD5E1] bg-white p-6 shadow-xs">
+          <h2 className="font-display text-base font-bold text-[#0F172A]">
+            Usuarios de la Organización y Baja LFPDPPP ({tenantUsers.length})
+          </h2>
+          <p className="text-xs text-slate-600">
+            Evalúa documentos vigentes y plazos de retención antes de suprimir datos personales o imágenes KYC (INE/Selfie) de un colaborador, aplicando Bloqueo Art. 26 o Supresión con Acta PDF.
+          </p>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 text-slate-500">
+                  <th className="py-2 pr-4">Usuario</th>
+                  <th className="py-2 pr-4">Rol</th>
+                  <th className="py-2 pr-4">Estado LFPDPPP</th>
+                  <th className="py-2 text-right">Gestión</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {tenantUsers.map((u) => (
+                  <tr key={u.user_id}>
+                    <td className="py-2.5 pr-4">
+                      <div className="font-semibold text-slate-900">{u.full_name || "Sin nombre"}</div>
+                      <div className="font-mono text-[11px] text-slate-500">{u.email}</div>
+                    </td>
+                    <td className="py-2.5 pr-4 font-mono text-[11px]">{u.role}</td>
+                    <td className="py-2.5 pr-4">
+                      {u.erased_at ? (
+                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
+                          Suprimido (LFPDPPP)
+                        </span>
+                      ) : u.lfpdppp_blocked_at ? (
+                        <span className="rounded-full bg-[#E0F2FE] px-2 py-0.5 text-[11px] font-semibold text-[#0284C7]">
+                          Bloqueado Art. 26
+                        </span>
+                      ) : u.is_active ? (
+                        <span className="rounded-full bg-[#ECFDF5] px-2 py-0.5 text-[11px] font-semibold text-[#059669]">
+                          Activo
+                        </span>
+                      ) : (
+                        <span className="rounded-full bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-700">
+                          Suspendido
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2.5 text-right">
+                      {u.user_id !== session?.user_id && !u.erased_at && (
+                        <button
+                          type="button"
+                          onClick={() => setErasureUserId(u.user_id)}
+                          className="rounded-lg border border-rose-200 px-3 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
+                        >
+                          Baja / LFPDPPP
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
       </main>
+
+      {erasureUserId && (
+        <UserErasureModal
+          userId={erasureUserId}
+          adminScope={false}
+          onClose={() => setErasureUserId(null)}
+          onCompleted={loadAll}
+        />
+      )}
 
       {/* Modal Vaciar Papelera con Palabra Variable y Acta de Borrado */}
       {(trashChallenge || lastCertificate) && (
