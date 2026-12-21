@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from pydantic import BaseModel
 
 from app.core.config import Settings, get_settings
@@ -20,6 +20,8 @@ from app.services.auth import AuthenticatedActor, require_superadmin
 from app.services.email import get_email_provider
 from app.services.evidence_store import db_get_evidence_by_uuid
 from app.services.plans import PLAN_CATALOG
+from app.services.rbac import ALL_VALID_ROLES, normalize_role
+from app.services.user_bulk_import import build_users_csv_template, process_users_csv_import
 from app.services.user_erasure import (
     assess_user_erasure_risk,
     block_user_lfpdppp,
@@ -28,7 +30,7 @@ from app.services.user_erasure import (
 
 router = APIRouter(prefix="/v1/admin", tags=["admin"])
 
-VALID_ROLES = ["SUPERADMIN", "OWNER", "MEMBER"]
+VALID_ROLES = ALL_VALID_ROLES
 VALID_PLANS = list(PLAN_CATALOG.keys())
 
 
@@ -583,3 +585,44 @@ async def admin_erase_user_lfpdppp(
         await conn.execute("UPDATE trash_challenges SET used_at = NOW() WHERE id = %s::uuid", (ch_row[0],))
         await conn.commit()
         return res
+
+
+@router.get("/users/template.csv")
+async def download_admin_users_csv_template(
+    _admin: AuthenticatedActor = Depends(require_superadmin),
+) -> Response:
+    """Descarga la plantilla CSV oficial para carga masiva global (SUPERADMIN)."""
+    csv_bytes = build_users_csv_template()
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="fidesign_plantilla_usuarios.csv"'},
+    )
+
+
+@router.post("/users/bulk-import")
+async def bulk_import_admin_users(
+    tenant_id: str = Form(...),
+    csv_file: UploadFile = File(...),
+    admin: AuthenticatedActor = Depends(require_superadmin),
+) -> dict:
+    """Carga masiva vía CSV de usuarios internos y contactos externos para cualquier tenant."""
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    raw = await csv_file.read()
+    if len(raw) > 2 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="El archivo CSV excede el límite de 2 MB.")
+
+    inviter_uuid = admin.user_id if not admin.user_id.startswith("apikey:") else None
+    async with pool.connection() as conn:
+        result = await process_users_csv_import(
+            conn,
+            csv_bytes=raw,
+            target_tenant_id=tenant_id,
+            actor_user_id=inviter_uuid,
+            allow_internal=True,
+        )
+        await conn.commit()
+    return result

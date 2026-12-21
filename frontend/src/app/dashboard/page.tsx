@@ -8,7 +8,11 @@ import { UserErasureModal } from "@/components/UserErasureModal";
 import {
   ApiKeyCreatedResponse,
   ApiKeyListItem,
+  bulkImportTenantUsers,
+  BulkImportUsersResult,
   createApiKey,
+  createTenantUser,
+  deleteExternalContact,
   DeletionCertificateItem,
   downloadDeletionCertificatePdf,
   emptyDocumentsTrash,
@@ -17,8 +21,10 @@ import {
   getTenantRetentionAlerts,
   getTenantSettings,
   getTenantStorage,
+  getTenantUsersCsvTemplateUrl,
   listApiKeys,
   listDeletionCertificates,
+  listExternalContacts,
   listMyPendingSignatures,
   listTenantDocuments,
   listTenantUsers,
@@ -31,13 +37,17 @@ import {
   RetentionAlertItem,
   RetentionPolicyItem,
   revokeApiKey,
+  TENANT_ROLE_OPTIONS,
   TenantDocumentItem,
+  TenantExternalContactItem,
   TenantStorageInfo,
   TenantUserListItem,
   TrashChallengeResponse,
   trashTenantDocument,
   updateRetentionPolicies,
   updateTenantRetention,
+  updateTenantUserRole,
+  upsertExternalContact,
   UserSession,
 } from "@/lib/api";
 
@@ -48,7 +58,24 @@ export default function DashboardPage() {
   const [trashedDocs, setTrashedDocs] = useState<TenantDocumentItem[]>([]);
   const [pendingInbox, setPendingInbox] = useState<PendingInboxSignatureItem[]>([]);
   const [tenantUsers, setTenantUsers] = useState<TenantUserListItem[]>([]);
+  const [externalContacts, setExternalContacts] = useState<TenantExternalContactItem[]>([]);
   const [erasureUserId, setErasureUserId] = useState<string | null>(null);
+
+  const [newUserEmail, setNewUserEmail] = useState("");
+  const [newUserName, setNewUserName] = useState("");
+  const [newUserRole, setNewUserRole] = useState("SIGNER_INTERNAL");
+  const [creatingUser, setCreatingUser] = useState(false);
+
+  const [extEmail, setExtEmail] = useState("");
+  const [extName, setExtName] = useState("");
+  const [extPhone, setExtPhone] = useState("");
+  const [extQuality, setExtQuality] = useState("");
+  const [savingExt, setSavingExt] = useState(false);
+
+  const [bulkFile, setBulkFile] = useState<File | null>(null);
+  const [bulkImporting, setBulkImporting] = useState(false);
+  const [bulkResult, setBulkResult] = useState<BulkImportUsersResult | null>(null);
+  const [userMgmtMsg, setUserMgmtMsg] = useState<string | null>(null);
   const [showDocTrash, setShowDocTrash] = useState(false);
   const [keys, setKeys] = useState<ApiKeyListItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -96,7 +123,7 @@ export default function DashboardPage() {
         : String(me.retention_days)
     );
 
-    const [docList, trashList, keyList, tSettings, policyList, certList, inboxList, tUsers, stInfo, rAlerts] = await Promise.all([
+    const [docList, trashList, keyList, tSettings, policyList, certList, inboxList, tUsers, extList, stInfo, rAlerts] = await Promise.all([
       listTenantDocuments(false),
       listTenantDocuments(true).catch(() => []),
       listApiKeys(),
@@ -105,6 +132,7 @@ export default function DashboardPage() {
       listDeletionCertificates().catch(() => []),
       listMyPendingSignatures().catch(() => []),
       listTenantUsers().catch(() => []),
+      listExternalContacts().catch(() => []),
       getTenantStorage().catch(() => null),
       getTenantRetentionAlerts().catch(() => []),
     ]);
@@ -115,6 +143,7 @@ export default function DashboardPage() {
     setDeletionCerts(certList);
     setPendingInbox(inboxList);
     setTenantUsers(tUsers);
+    setExternalContacts(extList);
     setStorageInfo(stInfo);
     setRetentionAlerts(rAlerts);
     if (tSettings) {
@@ -1073,67 +1102,363 @@ export default function DashboardPage() {
         )}
       </section>
 
-      {/* Usuarios de la Empresa y Baja LFPDPPP */}
-      {tenantUsers.length > 0 && (
-        <section className="space-y-3 rounded-[12px] border border-[#CBD5E1] bg-white p-6 shadow-xs">
-          <h2 className="font-display text-base font-bold text-[#0F172A]">
-            Usuarios de la Organización y Baja LFPDPPP ({tenantUsers.length})
-          </h2>
-          <p className="text-xs text-slate-600">
-            Evalúa documentos vigentes y plazos de retención antes de suprimir datos personales o imágenes KYC (INE/Selfie) de un colaborador, aplicando Bloqueo Art. 26 o Supresión con Acta PDF.
-          </p>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 text-slate-500">
-                  <th className="py-2 pr-4">Usuario</th>
-                  <th className="py-2 pr-4">Rol</th>
-                  <th className="py-2 pr-4">Estado LFPDPPP</th>
-                  <th className="py-2 text-right">Gestión</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {tenantUsers.map((u) => (
-                  <tr key={u.user_id}>
-                    <td className="py-2.5 pr-4">
-                      <div className="font-semibold text-slate-900">{u.full_name || "Sin nombre"}</div>
-                      <div className="font-mono text-[11px] text-slate-500">{u.email}</div>
-                    </td>
-                    <td className="py-2.5 pr-4 font-mono text-[11px]">{u.role}</td>
-                    <td className="py-2.5 pr-4">
-                      {u.erased_at ? (
-                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
-                          Suprimido (LFPDPPP)
-                        </span>
-                      ) : u.lfpdppp_blocked_at ? (
-                        <span className="rounded-full bg-[#E0F2FE] px-2 py-0.5 text-[11px] font-semibold text-[#0284C7]">
-                          Bloqueado Art. 26
-                        </span>
-                      ) : u.is_active ? (
-                        <span className="rounded-full bg-[#ECFDF5] px-2 py-0.5 text-[11px] font-semibold text-[#059669]">
-                          Activo
-                        </span>
-                      ) : (
-                        <span className="rounded-full bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-700">
-                          Suspendido
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-2.5 text-right">
-                      {u.user_id !== session?.user_id && !u.erased_at && (
-                        <button
-                          type="button"
-                          onClick={() => setErasureUserId(u.user_id)}
-                          className="rounded-lg border border-rose-200 px-3 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
-                        >
-                          Baja / LFPDPPP
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+      {/* Usuarios de la Empresa, Roles RBAC, Carga Masiva CSV y Contactos Externos */}
+      {session && ["OWNER", "ADMIN", "SUPERADMIN", "REPO_MANAGER", "OPERATOR_SENDER"].includes(session.role) && (
+        <section className="space-y-5 rounded-[12px] border border-[#CBD5E1] bg-white p-6 shadow-xs">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="font-display text-base font-bold text-[#0F172A]">
+                Equipo Interno, Roles RBAC y Contactos Externos
+              </h2>
+              <p className="text-xs text-slate-600">
+                Pre-registra colaboradores y firmantes externos. Su identidad real queda validada al iniciar sesión (Magic Link/Google) y criptográficamente al firmar (e.firma, OTP o INE + Selfie).
+              </p>
+            </div>
+            <a
+              href={getTenantUsersCsvTemplateUrl()}
+              className="rounded-[10px] border border-[#0284C7] bg-[#E0F2FE]/40 px-3 py-1.5 text-xs font-semibold text-[#0284C7] hover:bg-[#E0F2FE]"
+            >
+              Descargar plantilla CSV
+            </a>
+          </div>
+
+          {userMgmtMsg && (
+            <div className="rounded-[10px] border border-[#0284C7]/40 bg-[#E0F2FE]/60 px-3 py-2 text-xs font-medium text-[#0F172A]">
+              {userMgmtMsg}
+            </div>
+          )}
+
+          {/* Carga Masiva CSV */}
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!bulkFile) return;
+              setBulkImporting(true);
+              setUserMgmtMsg(null);
+              setBulkResult(null);
+              try {
+                const res = await bulkImportTenantUsers(bulkFile);
+                setBulkResult(res);
+                setBulkFile(null);
+                setUserMgmtMsg(
+                  `Carga CSV procesada: ${res.created_internal} internos, ${res.created_external} externos, ${res.updated} actualizados.`
+                );
+                await loadAll();
+              } catch (err: unknown) {
+                setUserMgmtMsg(err instanceof Error ? err.message : "Error al importar CSV.");
+              } finally {
+                setBulkImporting(false);
+              }
+            }}
+            className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-slate-200 bg-slate-50 p-3"
+          >
+            <div className="text-xs text-slate-700">
+              <span className="font-semibold text-[#0F172A]">Carga masiva vía CSV:</span>{" "}
+              {["OWNER", "ADMIN", "SUPERADMIN"].includes(session.role)
+                ? "Puedes importar filas INTERNAL y EXTERNAL."
+                : "Como Operador/Gestor puedes importar contactos EXTERNAL (no internos)."}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="file"
+                accept=".csv,text/csv"
+                onChange={(e) => setBulkFile(e.target.files?.[0] || null)}
+                className="text-xs text-slate-600 file:mr-2 file:rounded-[8px] file:border file:border-slate-300 file:bg-white file:px-3 file:py-1 file:text-xs file:font-semibold"
+              />
+              <button
+                type="submit"
+                disabled={!bulkFile || bulkImporting}
+                className="rounded-[10px] bg-[#0F172A] px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                {bulkImporting ? "Importando..." : "Cargar plantilla CSV"}
+              </button>
+            </div>
+          </form>
+
+          {bulkResult && (
+            <div className="rounded-[10px] border border-slate-200 bg-slate-50 p-3 text-xs">
+              <p className="font-semibold text-[#0F172A]">
+                Resultado ({bulkResult.total_rows} filas): {bulkResult.created_internal} internos ·{" "}
+                {bulkResult.created_external} externos · {bulkResult.updated} actualizados · {bulkResult.errors.length} errores.
+              </p>
+              {bulkResult.errors.length > 0 && (
+                <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-rose-700">
+                  {bulkResult.errors.slice(0, 6).map((errItem, idx) => (
+                    <li key={idx}>
+                      Fila {errItem.row} ({errItem.email || "sin correo"}): {errItem.error}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {/* Alta y tabla de usuarios internos (solo OWNER / ADMIN / SUPERADMIN) */}
+          {["OWNER", "ADMIN", "SUPERADMIN"].includes(session.role) && (
+            <div className="space-y-3 border-t border-slate-200 pt-4">
+              <h3 className="text-xs font-bold uppercase tracking-wide text-[#0F172A]">
+                Usuarios Internos ({tenantUsers.length})
+              </h3>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!newUserEmail.trim() || !newUserName.trim()) return;
+                  setCreatingUser(true);
+                  setUserMgmtMsg(null);
+                  try {
+                    await createTenantUser({
+                      email: newUserEmail.trim(),
+                      full_name: newUserName.trim(),
+                      role: newUserRole,
+                    });
+                    setNewUserEmail("");
+                    setNewUserName("");
+                    setUserMgmtMsg("Usuario interno guardado. Quedará verificado al iniciar sesión por primera vez.");
+                    await loadAll();
+                  } catch (err: unknown) {
+                    setUserMgmtMsg(err instanceof Error ? err.message : "No se pudo dar de alta al usuario.");
+                  } finally {
+                    setCreatingUser(false);
+                  }
+                }}
+                className="grid gap-2 sm:grid-cols-4"
+              >
+                <input
+                  type="email"
+                  required
+                  value={newUserEmail}
+                  onChange={(e) => setNewUserEmail(e.target.value)}
+                  placeholder="correo@empresa.mx"
+                  className="rounded-[10px] border border-[#CBD5E1] px-3 py-1.5 text-xs"
+                />
+                <input
+                  type="text"
+                  required
+                  value={newUserName}
+                  onChange={(e) => setNewUserName(e.target.value)}
+                  placeholder="Nombre completo"
+                  className="rounded-[10px] border border-[#CBD5E1] px-3 py-1.5 text-xs"
+                />
+                <select
+                  value={newUserRole}
+                  onChange={(e) => setNewUserRole(e.target.value)}
+                  className="rounded-[10px] border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs"
+                >
+                  {TENANT_ROLE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="submit"
+                  disabled={creatingUser}
+                  className="rounded-[10px] bg-[#0284C7] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0369A1]"
+                >
+                  {creatingUser ? "Guardando..." : "+ Alta Usuario Interno"}
+                </button>
+              </form>
+
+              {tenantUsers.length > 0 && (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-slate-500">
+                        <th className="py-2 pr-4">Usuario</th>
+                        <th className="py-2 pr-4">Rol RBAC</th>
+                        <th className="py-2 pr-4">Identidad</th>
+                        <th className="py-2 pr-4">Estado LFPDPPP</th>
+                        <th className="py-2 text-right">Gestión</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {tenantUsers.map((u) => (
+                        <tr key={u.user_id}>
+                          <td className="py-2.5 pr-4">
+                            <div className="font-semibold text-slate-900">{u.full_name || "Sin nombre"}</div>
+                            <div className="font-mono text-[11px] text-slate-500">{u.email}</div>
+                          </td>
+                          <td className="py-2.5 pr-4">
+                            <select
+                              value={u.role}
+                              disabled={u.user_id === session.user_id || Boolean(u.erased_at)}
+                              onChange={async (e) => {
+                                try {
+                                  await updateTenantUserRole(u.user_id, e.target.value);
+                                  setUserMgmtMsg(`Rol actualizado para ${u.email}.`);
+                                  await loadAll();
+                                } catch (err: unknown) {
+                                  setUserMgmtMsg(err instanceof Error ? err.message : "No se pudo cambiar el rol.");
+                                }
+                              }}
+                              className="rounded-[8px] border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] disabled:opacity-60"
+                            >
+                              {TENANT_ROLE_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.value}
+                                </option>
+                              ))}
+                            </select>
+                          </td>
+                          <td className="py-2.5 pr-4">
+                            {u.identity_verified ? (
+                              <span className="rounded-full bg-[#ECFDF5] px-2 py-0.5 text-[11px] font-semibold text-[#059669]">
+                                Verificado
+                              </span>
+                            ) : (
+                              <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                                Pendiente 1er ingreso
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 pr-4">
+                            {u.erased_at ? (
+                              <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
+                                Suprimido (LFPDPPP)
+                              </span>
+                            ) : u.lfpdppp_blocked_at ? (
+                              <span className="rounded-full bg-[#E0F2FE] px-2 py-0.5 text-[11px] font-semibold text-[#0284C7]">
+                                Bloqueado Art. 26
+                              </span>
+                            ) : u.is_active ? (
+                              <span className="rounded-full bg-[#ECFDF5] px-2 py-0.5 text-[11px] font-semibold text-[#059669]">
+                                Activo
+                              </span>
+                            ) : (
+                              <span className="rounded-full bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-700">
+                                Suspendido
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 text-right">
+                            {u.user_id !== session?.user_id && !u.erased_at && (
+                              <button
+                                type="button"
+                                onClick={() => setErasureUserId(u.user_id)}
+                                className="rounded-lg border border-rose-200 px-3 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
+                              >
+                                Baja / LFPDPPP
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Directorio de Contactos Externos */}
+          <div className="space-y-3 border-t border-slate-200 pt-4">
+            <h3 className="text-xs font-bold uppercase tracking-wide text-[#0F172A]">
+              Directorio de Firmantes Externos ({externalContacts.length})
+            </h3>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!extEmail.trim() || !extName.trim()) return;
+                setSavingExt(true);
+                setUserMgmtMsg(null);
+                try {
+                  await upsertExternalContact({
+                    email: extEmail.trim(),
+                    full_name: extName.trim(),
+                    phone: extPhone.trim() || undefined,
+                    default_quality: extQuality.trim() || undefined,
+                  });
+                  setExtEmail("");
+                  setExtName("");
+                  setExtPhone("");
+                  setExtQuality("");
+                  setUserMgmtMsg("Contacto externo guardado en el directorio de la empresa.");
+                  await loadAll();
+                } catch (err: unknown) {
+                  setUserMgmtMsg(err instanceof Error ? err.message : "No se pudo guardar el contacto.");
+                } finally {
+                  setSavingExt(false);
+                }
+              }}
+              className="grid gap-2 sm:grid-cols-5"
+            >
+              <input
+                type="email"
+                required
+                value={extEmail}
+                onChange={(e) => setExtEmail(e.target.value)}
+                placeholder="externo@cliente.mx"
+                className="rounded-[10px] border border-[#CBD5E1] px-3 py-1.5 text-xs"
+              />
+              <input
+                type="text"
+                required
+                value={extName}
+                onChange={(e) => setExtName(e.target.value)}
+                placeholder="Nombre completo"
+                className="rounded-[10px] border border-[#CBD5E1] px-3 py-1.5 text-xs"
+              />
+              <input
+                type="text"
+                value={extPhone}
+                onChange={(e) => setExtPhone(e.target.value)}
+                placeholder="WhatsApp (+52...)"
+                className="rounded-[10px] border border-[#CBD5E1] px-3 py-1.5 text-xs"
+              />
+              <input
+                type="text"
+                value={extQuality}
+                onChange={(e) => setExtQuality(e.target.value)}
+                placeholder="Calidad (ej. Proveedor)"
+                className="rounded-[10px] border border-[#CBD5E1] px-3 py-1.5 text-xs"
+              />
+              <button
+                type="submit"
+                disabled={savingExt}
+                className="rounded-[10px] border border-[#0284C7] bg-white px-3 py-1.5 text-xs font-semibold text-[#0284C7] hover:bg-[#E0F2FE]/40"
+              >
+                {savingExt ? "Guardando..." : "+ Alta Externo"}
+              </button>
+            </form>
+
+            {externalContacts.length > 0 && (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500">
+                      <th className="py-2 pr-4">Contacto Externo</th>
+                      <th className="py-2 pr-4">WhatsApp / Tel.</th>
+                      <th className="py-2 pr-4">Calidad habitual</th>
+                      <th className="py-2 text-right">Acciones</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {externalContacts.map((c) => (
+                      <tr key={c.contact_id}>
+                        <td className="py-2 pr-4">
+                          <div className="font-semibold text-slate-900">{c.full_name}</div>
+                          <div className="font-mono text-[11px] text-slate-500">{c.email}</div>
+                        </td>
+                        <td className="py-2 pr-4 font-mono text-[11px] text-slate-600">{c.phone || "—"}</td>
+                        <td className="py-2 pr-4 text-slate-700">{c.default_quality || "—"}</td>
+                        <td className="py-2 text-right">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await deleteExternalContact(c.contact_id);
+                              await loadAll();
+                            }}
+                            className="text-[11px] font-medium text-rose-700 hover:underline"
+                          >
+                            Eliminar
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </section>
       )}

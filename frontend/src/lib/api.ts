@@ -1961,6 +1961,8 @@ export interface TenantUserListItem {
   lfpdppp_blocked_at?: string | null;
   erased_at?: string | null;
   created_at?: string | null;
+  role_label?: string;
+  identity_verified?: boolean;
 }
 
 export interface UserErasureAssessment {
@@ -2055,4 +2057,176 @@ export async function eraseUserLfpdppp(
     throw new Error(err?.detail || "No se pudo completar la supresión del usuario.");
   }
   return response.json();
+}
+
+export const TENANT_ROLE_OPTIONS: Array<{
+  value: string;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "OWNER",
+    label: "Propietario (OWNER)",
+    description: "Control total de la empresa, facturación, políticas y usuarios.",
+  },
+  {
+    value: "ADMIN",
+    label: "Administrador de Empresa (ADMIN)",
+    description: "Configura preferencias, usuarios internos/externos, retención y repositorio.",
+  },
+  {
+    value: "REPO_MANAGER",
+    label: "Gestor de Repositorio (REPO_MANAGER)",
+    description: "Administra carpetas/expedientes, descarga, archiva, solicita firmas y da de alta externos.",
+  },
+  {
+    value: "OPERATOR_SENDER",
+    label: "Operador Solicitante (OPERATOR_SENDER)",
+    description: "Solicita firmas, archiva documentos y da de alta firmantes externos (no internos).",
+  },
+  {
+    value: "SIGNER_INTERNAL",
+    label: "Firmante Interno (SIGNER_INTERNAL)",
+    description: "Solo firma documentos asignados y consulta sus expedientes.",
+  },
+  {
+    value: "AUDITOR_VIEWER",
+    label: "Auditor / Consulta (AUDITOR_VIEWER)",
+    description: "Solo lectura de documentos firmados, informes técnicos y actas de destrucción.",
+  },
+];
+
+export interface TenantExternalContactItem {
+  contact_id: string;
+  email: string;
+  full_name: string;
+  phone?: string | null;
+  rfc?: string | null;
+  default_quality?: string | null;
+  notes?: string | null;
+  created_at?: string | null;
+}
+
+export interface BulkImportUsersResult {
+  total_rows: number;
+  created_internal: number;
+  created_external: number;
+  updated: number;
+  errors: Array<{ row: number; email?: string; error: string }>;
+}
+
+export async function createTenantUser(payload: {
+  email: string;
+  full_name: string;
+  role: string;
+}): Promise<{ user_id: string; email: string; full_name: string; role: string; updated: boolean }> {
+  const response = await fetch(`${API_BASE_URL}/v1/tenant/users`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const err = (await response.json().catch(() => null)) as { detail?: string } | null;
+    throw new Error(err?.detail || "No se pudo dar de alta al usuario interno.");
+  }
+  return response.json();
+}
+
+export async function updateTenantUserRole(
+  userId: string,
+  role: string
+): Promise<{ user_id: string; role: string; role_label: string }> {
+  const response = await fetch(`${API_BASE_URL}/v1/tenant/users/${encodeURIComponent(userId)}/role`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify({ role }),
+  });
+  if (!response.ok) {
+    const err = (await response.json().catch(() => null)) as { detail?: string } | null;
+    throw new Error(err?.detail || "No se pudo actualizar el rol del usuario.");
+  }
+  return response.json();
+}
+
+export function getTenantUsersCsvTemplateUrl(): string {
+  return `${API_BASE_URL}/v1/tenant/users/template.csv`;
+}
+
+export function getAdminUsersCsvTemplateUrl(): string {
+  return `${API_BASE_URL}/v1/admin/users/template.csv`;
+}
+
+export async function bulkImportTenantUsers(file: File): Promise<BulkImportUsersResult> {
+  const formData = new FormData();
+  formData.append("csv_file", file);
+  const response = await fetch(`${API_BASE_URL}/v1/tenant/users/bulk-import`, {
+    method: "POST",
+    credentials: "include",
+    body: formData,
+  });
+  if (!response.ok) {
+    const err = (await response.json().catch(() => null)) as { detail?: string } | null;
+    throw new Error(err?.detail || "Error al procesar la plantilla CSV.");
+  }
+  return response.json() as Promise<BulkImportUsersResult>;
+}
+
+export async function bulkImportAdminUsers(
+  tenantId: string,
+  file: File
+): Promise<BulkImportUsersResult> {
+  const formData = new FormData();
+  formData.append("tenant_id", tenantId);
+  formData.append("csv_file", file);
+  const response = await fetch(`${API_BASE_URL}/v1/admin/users/bulk-import`, {
+    method: "POST",
+    credentials: "include",
+    body: formData,
+  });
+  if (!response.ok) {
+    const err = (await response.json().catch(() => null)) as { detail?: string } | null;
+    throw new Error(err?.detail || "Error al procesar la plantilla CSV en Administración Global.");
+  }
+  return response.json() as Promise<BulkImportUsersResult>;
+}
+
+export async function listExternalContacts(): Promise<TenantExternalContactItem[]> {
+  const response = await fetch(`${API_BASE_URL}/v1/tenant/external-contacts`, {
+    credentials: "include",
+    cache: "no-store",
+  });
+  if (!response.ok) return [];
+  return response.json() as Promise<TenantExternalContactItem[]>;
+}
+
+export async function upsertExternalContact(payload: {
+  email: string;
+  full_name: string;
+  phone?: string;
+  rfc?: string;
+  default_quality?: string;
+}): Promise<TenantExternalContactItem> {
+  const response = await fetch(`${API_BASE_URL}/v1/tenant/external-contacts`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const err = (await response.json().catch(() => null)) as { detail?: string } | null;
+    throw new Error(err?.detail || "No se pudo guardar el contacto externo.");
+  }
+  return response.json() as Promise<TenantExternalContactItem>;
+}
+
+export async function deleteExternalContact(contactId: string): Promise<void> {
+  const response = await fetch(
+    `${API_BASE_URL}/v1/tenant/external-contacts/${encodeURIComponent(contactId)}`,
+    { method: "DELETE", credentials: "include" }
+  );
+  if (!response.ok) {
+    throw new Error("No se pudo eliminar el contacto externo.");
+  }
 }

@@ -545,6 +545,25 @@ ALTER TABLE tenants ADD COLUMN IF NOT EXISTS deletion_mode VARCHAR(24) NOT NULL 
 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS extra_storage_gb INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE documents ADD COLUMN IF NOT EXISTS size_bytes BIGINT NOT NULL DEFAULT 0;
 
+-- Verificación de identidad de usuarios y directorio de contactos externos por tenant
+ALTER TABLE users ADD COLUMN IF NOT EXISTS identity_verified BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS invited_by UUID REFERENCES users(id);
+
+CREATE TABLE IF NOT EXISTS tenant_external_contacts (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    full_name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    phone VARCHAR(32),
+    expected_rfc VARCHAR(20),
+    default_capacity VARCHAR(120),
+    identity_status VARCHAR(32) NOT NULL DEFAULT 'PENDING_VERIFICATION',
+    created_by UUID REFERENCES users(id),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, email)
+);
+CREATE INDEX IF NOT EXISTS idx_tenant_ext_contacts_tenant ON tenant_external_contacts(tenant_id, created_at DESC);
+
 -- Solicitudes y emisión de Dictámenes Técnicos Criptográficos Formales (Nivel 2)
 CREATE TABLE IF NOT EXISTS technical_opinions (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

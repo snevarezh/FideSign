@@ -46,6 +46,7 @@ from app.services.plans import (
     enforce_signature_quota,
     require_feature,
 )
+from app.services.rbac import can_request_signatures, require_role
 from app.services.sat_validator import validate_sat_certificate
 from app.services.simple_signer import (
     append_signature_certificate_page,
@@ -616,6 +617,7 @@ async def create_workflow(
 ) -> dict:
     """Crea un flujo multi-firmante (estilo Approvals) y envía invitaciones a quienes están en turno."""
     require_feature(actor.plan, actor.role, "multi_signer", "Flujo Multi-Firmante")
+    require_role(can_request_signatures(actor.role, actor.is_superadmin), "solicitar firmas")
     await enforce_signature_quota(
         tenant_id=actor.tenant_id,
         plan_code=actor.plan,
@@ -836,6 +838,7 @@ async def list_workflows(
 ) -> list[WorkflowItem]:
     """Lista los flujos multi-firmante de la organización."""
     require_feature(actor.plan, actor.role, "multi_signer", "Flujo Multi-Firmante")
+    require_role(can_request_signatures(actor.role, actor.is_superadmin), "solicitar firmas")
     pool = get_db_pool()
     if pool is None:
         return []
@@ -896,6 +899,7 @@ async def cancel_workflow(
 ) -> WorkflowItem:
     """Cancela una solicitud de firma que aún no ha concluido y notifica a firmantes pendientes."""
     require_feature(actor.plan, actor.role, "multi_signer", "Flujo Multi-Firmante")
+    require_role(can_request_signatures(actor.role, actor.is_superadmin), "solicitar firmas")
     pool = get_db_pool()
     if pool is None:
         raise HTTPException(status_code=503, detail="Base de datos no disponible.")

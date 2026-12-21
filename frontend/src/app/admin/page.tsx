@@ -8,8 +8,11 @@ import { UserErasureModal } from "@/components/UserErasureModal";
 import {
   AdminOverviewResponse,
   AdminTechnicalOpinionItem,
+  bulkImportAdminUsers,
+  BulkImportUsersResult,
   createAdminUser,
   getAdminOverview,
+  getAdminUsersCsvTemplateUrl,
   getCurrentSession,
   issueAdminOpinion,
   listAdminOpinions,
@@ -35,6 +38,11 @@ export default function AdminPage() {
   const [newRole, setNewRole] = useState("OWNER");
   const [newPlan, setNewPlan] = useState("free");
   const [creatingUser, setCreatingUser] = useState(false);
+
+  const [bulkTenantId, setBulkTenantId] = useState("");
+  const [bulkFile, setBulkFile] = useState<File | null>(null);
+  const [bulkImporting, setBulkImporting] = useState(false);
+  const [bulkResult, setBulkResult] = useState<BulkImportUsersResult | null>(null);
 
   const loadAdmin = async () => {
     const me = await getCurrentSession();
@@ -119,6 +127,29 @@ export default function AdminPage() {
       setError(err instanceof Error ? err.message : "No se pudo crear el usuario.");
     } finally {
       setCreatingUser(false);
+    }
+  };
+
+  const handleBulkImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetTenant = bulkTenantId || overview?.tenants[0]?.tenant_id || "";
+    if (!targetTenant || !bulkFile) return;
+    setBulkImporting(true);
+    setError(null);
+    setStatusMsg(null);
+    setBulkResult(null);
+    try {
+      const res = await bulkImportAdminUsers(targetTenant, bulkFile);
+      setBulkResult(res);
+      setBulkFile(null);
+      setOverview(await getAdminOverview());
+      setStatusMsg(
+        `Importación completada: ${res.created_internal} internos, ${res.created_external} externos, ${res.updated} actualizados.`
+      );
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Error al importar plantilla CSV.");
+    } finally {
+      setBulkImporting(false);
     }
   };
 
@@ -251,6 +282,70 @@ export default function AdminPage() {
                   </button>
                 </div>
               </form>
+
+              <div className="mt-4 border-t border-slate-200 pt-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-xs font-bold text-[#0F172A]">
+                      Carga Masiva de Usuarios y Contactos Externos (Plantilla CSV)
+                    </h3>
+                    <p className="text-[11px] text-slate-600">
+                      Descarga la plantilla oficial, llénala con usuarios <code className="font-mono">INTERNAL</code> o{" "}
+                      <code className="font-mono">EXTERNAL</code> y cárgala en la empresa seleccionada.
+                    </p>
+                  </div>
+                  <a
+                    href={getAdminUsersCsvTemplateUrl()}
+                    className="rounded-[10px] border border-[#0284C7] bg-[#E0F2FE]/40 px-3 py-1.5 text-xs font-semibold text-[#0284C7] hover:bg-[#E0F2FE]"
+                  >
+                    Descargar plantilla CSV
+                  </a>
+                </div>
+                <form onSubmit={handleBulkImport} className="mt-3 flex flex-wrap items-center gap-2">
+                  <select
+                    value={bulkTenantId || overview.tenants[0]?.tenant_id || ""}
+                    onChange={(e) => setBulkTenantId(e.target.value)}
+                    className="rounded-[10px] border border-[#CBD5E1] bg-white px-2.5 py-2 text-xs"
+                  >
+                    {overview.tenants.map((t) => (
+                      <option key={t.tenant_id} value={t.tenant_id}>
+                        {t.name} ({t.plan.toUpperCase()})
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="file"
+                    accept=".csv,text/csv"
+                    onChange={(e) => setBulkFile(e.target.files?.[0] || null)}
+                    className="text-xs text-slate-600 file:mr-2 file:rounded-[8px] file:border file:border-slate-300 file:bg-slate-50 file:px-3 file:py-1.5 file:text-xs file:font-semibold"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!bulkFile || bulkImporting}
+                    className="rounded-[10px] bg-[#0F172A] px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    {bulkImporting ? "Importando..." : "Cargar plantilla CSV"}
+                  </button>
+                </form>
+                {bulkResult && (
+                  <div className="mt-3 rounded-[10px] border border-slate-200 bg-slate-50 p-3 text-xs">
+                    <p className="font-semibold text-[#0F172A]">
+                      Resultado ({bulkResult.total_rows} filas): {bulkResult.created_internal} internos creados ·{" "}
+                      {bulkResult.created_external} externos creados · {bulkResult.updated} actualizados ·{" "}
+                      {bulkResult.errors.length} errores.
+                    </p>
+                    {bulkResult.errors.length > 0 && (
+                      <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-rose-700">
+                        {bulkResult.errors.slice(0, 8).map((errItem, idx) => (
+                          <li key={idx}>
+                            Fila {errItem.row} ({errItem.email || "sin correo"}): {errItem.error}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </div>
             </section>
 
             {/* Organizaciones y Planes */}

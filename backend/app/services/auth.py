@@ -156,6 +156,7 @@ async def upsert_user_and_tenant(
                 """
                 UPDATE users
                 SET last_login_at = NOW(),
+                    identity_verified = TRUE,
                     full_name = COALESCE(full_name, %s),
                     role = %s
                 WHERE id = %s
@@ -190,8 +191,8 @@ async def upsert_user_and_tenant(
 
         cur_u = await conn.execute(
             """
-            INSERT INTO users (tenant_id, email, full_name, role, auth_provider, last_login_at)
-            VALUES (%s, %s, %s, %s, %s, NOW())
+            INSERT INTO users (tenant_id, email, full_name, role, auth_provider, identity_verified, last_login_at)
+            VALUES (%s, %s, %s, %s, %s, TRUE, NOW())
             RETURNING id::text, role
             """,
             (tenant_id, norm_email, full_name, initial_role, auth_provider),

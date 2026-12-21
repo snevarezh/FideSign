@@ -6,7 +6,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from pydantic import BaseModel
 
 from app.core.config import Settings, get_settings
@@ -29,9 +29,20 @@ from app.services.deletion_certificate import (
     render_deletion_certificate_pdf,
 )
 from app.services.plans import get_tenant_storage_usage, require_feature
+from app.services.rbac import (
+    ROLE_LABELS,
+    TENANT_ROLES,
+    can_manage_external_contacts,
+    can_manage_internal_users,
+    can_request_signatures,
+    is_tenant_admin,
+    normalize_role,
+    require_role,
+)
 from app.services.retention import get_expiring_documents_for_tenant, run_retention_purge
 from app.services.retention_catalog import RETENTION_CATEGORIES, RETENTION_CATEGORY_MAP
 from app.services.storage import get_storage_provider
+from app.services.user_bulk_import import build_users_csv_template, process_users_csv_import
 from app.services.user_erasure import (
     assess_user_erasure_risk,
     block_user_lfpdppp,
@@ -404,11 +415,9 @@ class TrashEmptyRequest(BaseModel):
 
 
 def _require_tenant_admin(actor: AuthenticatedActor) -> None:
-    if actor.is_superadmin or actor.role in ("OWNER", "ADMIN", "SUPERADMIN"):
-        return
-    raise HTTPException(
-        status_code=403,
-        detail="Solo el administrador de la empresa puede modificar políticas de retención o vaciar la papelera.",
+    require_role(
+        is_tenant_admin(actor.role, actor.is_superadmin),
+        "administrar la empresa, usuarios internos o políticas de retención",
     )
 
 
@@ -1035,7 +1044,7 @@ class UserEraseRequest(BaseModel):
 async def list_tenant_users(
     actor: AuthenticatedActor = Depends(get_current_user),
 ) -> list[dict]:
-    """Lista los usuarios registrados del tenant para gestión LFPDPPP."""
+    """Lista los usuarios registrados del tenant con su rol y estado de verificación."""
     _require_tenant_admin(actor)
     pool = get_db_pool()
     if pool is None:
@@ -1045,11 +1054,11 @@ async def list_tenant_users(
         cur = await conn.execute(
             """
             SELECT id::text, email, full_name, role, is_active,
-                   lfpdppp_blocked_at, erased_at, created_at
+                   lfpdppp_blocked_at, erased_at, created_at, identity_verified
             FROM users
             WHERE tenant_id = %s::uuid
             ORDER BY created_at DESC
-            LIMIT 100
+            LIMIT 200
             """,
             (actor.tenant_id,),
         )
@@ -1060,14 +1069,329 @@ async def list_tenant_users(
             "user_id": r[0],
             "email": r[1],
             "full_name": r[2],
-            "role": r[3],
+            "role": normalize_role(r[3]),
+            "role_label": ROLE_LABELS.get(normalize_role(r[3]), r[3]),
             "is_active": bool(r[4]),
             "lfpdppp_blocked_at": r[5].isoformat() if r[5] else None,
             "erased_at": r[6].isoformat() if r[6] else None,
             "created_at": r[7].isoformat() if r[7] else None,
+            "identity_verified": bool(r[8]),
         }
         for r in rows
     ]
+
+
+class TenantUserCreateRequest(BaseModel):
+    email: str
+    full_name: str
+    role: str = "SIGNER_INTERNAL"
+
+
+class TenantUserRoleUpdateRequest(BaseModel):
+    role: str
+
+
+class ExternalContactCreateRequest(BaseModel):
+    email: str
+    full_name: str
+    phone: str | None = None
+    rfc: str | None = None
+    default_quality: str | None = None
+    notes: str | None = None
+
+
+@router.post("/users")
+async def create_tenant_user(
+    payload: TenantUserCreateRequest,
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> dict:
+    """Pre-registra un usuario interno del tenant (requiere OWNER/ADMIN/SUPERADMIN)."""
+    require_role(
+        can_manage_internal_users(actor.role, actor.is_superadmin),
+        "dar de alta usuarios internos",
+    )
+    email = payload.email.strip().lower()
+    full_name = payload.full_name.strip()
+    role = normalize_role(payload.role)
+    if "@" not in email or not full_name:
+        raise HTTPException(status_code=400, detail="Correo y nombre completo son obligatorios.")
+    if role not in TENANT_ROLES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Rol inválido. Opciones permitidas: {', '.join(TENANT_ROLES)}",
+        )
+
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    inviter_uuid = actor.user_id if not actor.user_id.startswith("apikey:") else None
+    async with pool.connection() as conn:
+        cur_existing = await conn.execute(
+            "SELECT id::text, tenant_id::text FROM users WHERE LOWER(email) = LOWER(%s) LIMIT 1",
+            (email,),
+        )
+        row = await cur_existing.fetchone()
+        if row is not None:
+            if row[1] != actor.tenant_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Este correo ya pertenece a otra organización en FideSign.",
+                )
+            await conn.execute(
+                """
+                UPDATE users
+                SET full_name = %s, role = %s, is_active = TRUE
+                WHERE id = %s::uuid
+                """,
+                (full_name, role, row[0]),
+            )
+            await conn.commit()
+            return {
+                "user_id": row[0],
+                "email": email,
+                "full_name": full_name,
+                "role": role,
+                "identity_verified": False,
+                "updated": True,
+            }
+
+        cur_ins = await conn.execute(
+            """
+            INSERT INTO users (tenant_id, email, full_name, role, is_active, identity_verified, invited_by)
+            VALUES (%s::uuid, %s, %s, %s, TRUE, FALSE, %s::uuid)
+            RETURNING id::text
+            """,
+            (actor.tenant_id, email, full_name, role, inviter_uuid),
+        )
+        new_row = await cur_ins.fetchone()
+        await conn.commit()
+        return {
+            "user_id": new_row[0],
+            "email": email,
+            "full_name": full_name,
+            "role": role,
+            "identity_verified": False,
+            "updated": False,
+        }
+
+
+@router.patch("/users/{target_user_id}/role")
+async def update_tenant_user_role(
+    target_user_id: UUID,
+    payload: TenantUserRoleUpdateRequest,
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> dict:
+    """Actualiza el rol de un usuario interno del tenant."""
+    require_role(
+        can_manage_internal_users(actor.role, actor.is_superadmin),
+        "modificar roles de usuarios internos",
+    )
+    role = normalize_role(payload.role)
+    if role not in TENANT_ROLES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Rol inválido. Opciones permitidas: {', '.join(TENANT_ROLES)}",
+        )
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            UPDATE users
+            SET role = %s
+            WHERE id = %s::uuid AND tenant_id = %s::uuid
+            RETURNING id::text, email, full_name, role
+            """,
+            (role, str(target_user_id), actor.tenant_id),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Usuario no encontrado en esta organización.")
+        await conn.commit()
+
+    return {
+        "user_id": row[0],
+        "email": row[1],
+        "full_name": row[2],
+        "role": row[3],
+        "role_label": ROLE_LABELS.get(row[3], row[3]),
+    }
+
+
+@router.get("/users/template.csv")
+async def download_tenant_users_csv_template(
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> Response:
+    """Descarga la plantilla CSV oficial para carga masiva de usuarios internos y externos."""
+    require_role(
+        can_manage_external_contacts(actor.role, actor.is_superadmin),
+        "descargar la plantilla de carga masiva",
+    )
+    csv_bytes = build_users_csv_template()
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="fidesign_plantilla_usuarios.csv"'},
+    )
+
+
+@router.post("/users/bulk-import")
+async def bulk_import_tenant_users(
+    csv_file: UploadFile = File(...),
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> dict:
+    """Carga masiva vía CSV de usuarios internos (solo Admin/Owner) y externos (Admin/Operator)."""
+    require_role(
+        can_manage_external_contacts(actor.role, actor.is_superadmin),
+        "importar usuarios o contactos externos",
+    )
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    raw = await csv_file.read()
+    if len(raw) > 2 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="El archivo CSV excede el límite de 2 MB.")
+
+    allow_internal = can_manage_internal_users(actor.role, actor.is_superadmin)
+    inviter_uuid = actor.user_id if not actor.user_id.startswith("apikey:") else None
+    async with pool.connection() as conn:
+        result = await process_users_csv_import(
+            conn,
+            csv_bytes=raw,
+            target_tenant_id=actor.tenant_id,
+            actor_user_id=inviter_uuid,
+            allow_internal=allow_internal,
+        )
+        await conn.commit()
+    return result
+
+
+@router.get("/external-contacts")
+async def list_external_contacts(
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> list[dict]:
+    """Lista los contactos externos autorizados del tenant para flujos de firma."""
+    require_role(
+        can_request_signatures(actor.role, actor.is_superadmin)
+        or can_manage_external_contacts(actor.role, actor.is_superadmin),
+        "consultar contactos externos",
+    )
+    pool = get_db_pool()
+    if pool is None:
+        return []
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT id::text, email, full_name, phone, rfc, default_quality, notes, created_at
+            FROM tenant_external_contacts
+            WHERE tenant_id = %s::uuid
+            ORDER BY full_name ASC, created_at DESC
+            LIMIT 300
+            """,
+            (actor.tenant_id,),
+        )
+        rows = await cur.fetchall()
+
+    return [
+        {
+            "contact_id": r[0],
+            "email": r[1],
+            "full_name": r[2],
+            "phone": r[3],
+            "rfc": r[4],
+            "default_quality": r[5],
+            "notes": r[6],
+            "created_at": r[7].isoformat() if r[7] else None,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/external-contacts")
+async def upsert_external_contact(
+    payload: ExternalContactCreateRequest,
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> dict:
+    """Da de alta o actualiza un contacto externo (permitido a Admin, RepoManager y OperatorSender)."""
+    require_role(
+        can_manage_external_contacts(actor.role, actor.is_superadmin),
+        "dar de alta firmantes externos",
+    )
+    email = payload.email.strip().lower()
+    full_name = payload.full_name.strip()
+    if "@" not in email or not full_name:
+        raise HTTPException(status_code=400, detail="Correo y nombre completo son obligatorios.")
+
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    inviter_uuid = actor.user_id if not actor.user_id.startswith("apikey:") else None
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            INSERT INTO tenant_external_contacts
+                (tenant_id, email, full_name, phone, rfc, default_quality, notes, created_by)
+            VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, %s::uuid)
+            ON CONFLICT (tenant_id, email) DO UPDATE SET
+                full_name = EXCLUDED.full_name,
+                phone = COALESCE(EXCLUDED.phone, tenant_external_contacts.phone),
+                rfc = COALESCE(EXCLUDED.rfc, tenant_external_contacts.rfc),
+                default_quality = COALESCE(EXCLUDED.default_quality, tenant_external_contacts.default_quality),
+                notes = COALESCE(EXCLUDED.notes, tenant_external_contacts.notes),
+                updated_at = NOW()
+            RETURNING id::text, email, full_name, phone, rfc, default_quality
+            """,
+            (
+                actor.tenant_id,
+                email,
+                full_name,
+                (payload.phone or "").strip() or None,
+                (payload.rfc or "").strip().upper() or None,
+                (payload.default_quality or "").strip() or None,
+                (payload.notes or "").strip() or None,
+                inviter_uuid,
+            ),
+        )
+        row = await cur.fetchone()
+        await conn.commit()
+
+    return {
+        "contact_id": row[0],
+        "email": row[1],
+        "full_name": row[2],
+        "phone": row[3],
+        "rfc": row[4],
+        "default_quality": row[5],
+    }
+
+
+@router.delete("/external-contacts/{contact_id}")
+async def delete_external_contact(
+    contact_id: UUID,
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> dict:
+    """Elimina un contacto externo del directorio del tenant."""
+    require_role(
+        can_manage_external_contacts(actor.role, actor.is_superadmin),
+        "eliminar contactos externos",
+    )
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    async with pool.connection() as conn:
+        await conn.execute(
+            "DELETE FROM tenant_external_contacts WHERE id = %s::uuid AND tenant_id = %s::uuid",
+            (str(contact_id), actor.tenant_id),
+        )
+        await conn.commit()
+    return {"deleted": True, "contact_id": str(contact_id)}
 
 
 @router.get("/users/{target_user_id}/erasure-assessment")

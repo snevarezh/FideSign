@@ -166,3 +166,30 @@ Toda cuenta pertenece a un `tenant`, pero el nivel de requisitos documentales es
 | **Enterprise** | Corporativos, Bancos, API B2B | Igual que Pro. | Constancia de Situación Fiscal (CSF), acta/poder de representación, **validación única con `.cer` público** del representante legal, **dominio corporativo verificado** (DNS TXT) y logo propio *(Planificado)*. | Acredita existencia legal, representación de apoderados y origen en dominio corporativo autenticado. |
 
 - **Firmantes invitados (`/sign/{token}`):** Nunca requieren crear cuenta; su identidad se respalda mediante e.firma SAT o correo nominativo + OTP (Correo/WhatsApp/SMS) + IP + User-Agent.
+
+---
+
+## 12. Control de Acceso Basado en Roles (RBAC), Carga Masiva CSV y Verificación de Identidad
+
+Implementado en `backend/app/services/rbac.py`, `backend/app/services/user_bulk_import.py`, `backend/app/api/routes/tenant.py`, `backend/app/api/routes/admin.py`, `frontend/src/app/dashboard/page.tsx` y `frontend/src/app/admin/page.tsx`:
+
+| Rol | Alcance | Capacidades principales |
+| :--- | :--- | :--- |
+| **`SUPERADMIN`** | Plataforma | Administración global de todos los *tenants*, planes, créditos, dictámenes y carga masiva global (`/v1/admin/*`). |
+| **`OWNER`** | Empresa (*Tenant*) | Propietario del tenant: control total, facturación, políticas de retención, usuarios internos y externos. |
+| **`ADMIN`** | Empresa (*Tenant*) | Administrador de empresa: configura preferencias, da de alta/modifica usuarios internos y externos, ejecuta carga masiva CSV y gestión LFPDPPP. |
+| **`REPO_MANAGER`** | Empresa (*Tenant*) | Gestor de repositorio: administra expedientes y carpetas, archiva, solicita firmas y da de alta contactos externos (sin gestionar usuarios internos ni facturación). |
+| **`OPERATOR_SENDER`** | Empresa (*Tenant*) | Operador solicitante: crea flujos y solicita firmas, archiva documentos en repositorio y da de alta firmantes externos (`tenant_external_contacts` y CSV `EXTERNAL`). No puede dar de alta usuarios internos ni modificar políticas de empresa. |
+| **`SIGNER_INTERNAL`** | Empresa (*Tenant*) | Firmante interno: únicamente firma documentos asignados y consulta sus expedientes. |
+| **`AUDITOR_VIEWER`** | Empresa (*Tenant*) | Auditor / Consulta: solo lectura de documentos firmados, informes técnicos y actas de destrucción. |
+| **`EXTERNAL_CONTACT`** | Directorio Externo (`tenant_external_contacts`) | Firmantes externos recurrentes (clientes, proveedores, contrapartes) sin acceso administrativo al tenant. |
+
+### Carga Masiva vía Plantilla CSV
+- Endpoint de descarga de plantilla oficial UTF-8 BOM: `GET /v1/tenant/users/template.csv` y `GET /v1/admin/users/template.csv` (`tipo_usuario,rol,nombre_completo,correo,telefono,rfc,calidad_habitual`).
+- Endpoint de importación: `POST /v1/tenant/users/bulk-import` y `POST /v1/admin/users/bulk-import`.
+- **Regla de seguridad:** `OPERATOR_SENDER` y `REPO_MANAGER` únicamente pueden importar filas `EXTERNAL`; cualquier fila `INTERNAL` en su carga es rechazada fila por fila en el reporte de errores. `OWNER`, `ADMIN` y `SUPERADMIN` pueden importar tanto `INTERNAL` como `EXTERNAL`.
+
+### Verificación Real de Identidad en Altas Pre-registradas
+El pre-registro individual o por CSV únicamente **pre-autoriza** el perfil (`users.identity_verified = FALSE` en internos):
+1. **Acceso a plataforma (usuarios internos):** `identity_verified` cambia a `TRUE` únicamente cuando el titular valida la posesión real del correo mediante **Magic Link** o **Google OAuth** (`backend/app/services/auth.py`).
+2. **Al momento de firmar (internos y externos):** La identidad jurídica se acredita mediante **e.firma SAT** (`.cer`/`.key` con validación de RFC esperado cuando se configura), **OTP en vivo** (Correo/WhatsApp/SMS) o **INE / Licencia + Selfie en vivo** (`SIMPLE_KYC`), además de IP y User-Agent en la bitácora.
