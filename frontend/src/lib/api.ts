@@ -1030,6 +1030,7 @@ export interface WorkflowSignerCreate {
   signer_capacity?: string | null;
   signature_method: "EFIRMA_SAT" | "SIMPLE_SIGNATURE" | "SIMPLE_KYC";
   send_copy_on_complete?: boolean;
+  invite_to_register?: boolean;
   box_json?: SignerBoxSpec | null;
 }
 
@@ -1874,4 +1875,27 @@ export async function issueAdminOpinion(
     throw new Error(err?.detail || "No se pudo emitir el Dictamen Técnico.");
   }
   return response.json();
+}
+
+export interface PendingInboxSignatureItem {
+  workflow_id: string;
+  title: string;
+  document_type: string;
+  sender_org: string;
+  signature_method: string;
+  signer_capacity?: string | null;
+  step_order: number;
+  sign_path?: string | null;
+  sign_url?: string | null;
+  expires_at?: string | null;
+  created_at?: string | null;
+}
+
+export async function listMyPendingSignatures(): Promise<PendingInboxSignatureItem[]> {
+  const response = await fetch(`${API_BASE_URL}/v1/workflows/inbox`, {
+    credentials: "include",
+    cache: "no-store",
+  });
+  if (!response.ok) return [];
+  return response.json() as Promise<PendingInboxSignatureItem[]>;
 }

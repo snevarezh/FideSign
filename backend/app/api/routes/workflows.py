@@ -192,6 +192,7 @@ async def _send_signer_invitation(
     signature_method: str,
     settings: Settings,
     message: str | None = None,
+    invite_to_register: bool = False,
 ) -> None:
     base_url = settings.frontend_base_url.rstrip("/")
     sign_url = f"{base_url}/sign/{raw_token}"
@@ -228,6 +229,13 @@ async def _send_signer_invitation(
             'style="background:#0284c7;color:#ffffff;padding:10px 18px;border-radius:8px;'
             'text-decoration:none;font-weight:600;">Abrir documento para firmar</a></p>'
             "<p style='color:#64748b;font-size:13px;'>No necesitas crear una cuenta ni iniciar sesión en FideSign; haz clic en el botón para revisar y firmar el documento.</p>"
+            + (
+                f"<p style='margin-top:12px;padding:10px 12px;background:#f0f9ff;border-radius:8px;font-size:12px;color:#0369a1;'>"
+                f"¿Aún no tienes cuenta? <a href='{base_url}/register?email={html.escape(to_email)}&name={html.escape(signer_name)}' style='color:#0284c7;font-weight:600;'>"
+                f"Regístrate gratis en FideSign</a> para conservar tu historial de documentos y agilizar futuras firmas.</p>"
+                if invite_to_register
+                else ""
+            )
         ),
     )
 
@@ -241,6 +249,7 @@ async def _send_signer_waiting_notice(
     raw_token: str,
     settings: Settings,
     message: str | None = None,
+    invite_to_register: bool = False,
 ) -> None:
     """Informa a firmantes de pasos posteriores que su firma depende de firmas previas."""
     base_url = settings.frontend_base_url.rstrip("/")
@@ -711,9 +720,10 @@ async def create_workflow(
                 INSERT INTO workflow_signers (
                     workflow_id, tenant_id, step_order, group_rule, signer_name,
                     signer_email, signer_phone, otp_channel, expected_rfc,
-                    signer_capacity, signature_method, send_copy_on_complete, token_hash, token_enc, status, box_json
+                    signer_capacity, signature_method, send_copy_on_complete, invite_to_register,
+                    token_hash, token_enc, status, box_json
                 )
-                VALUES (%s::uuid, %s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                VALUES (%s::uuid, %s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
                 """,
                 (
                     wf_id,
@@ -728,6 +738,7 @@ async def create_workflow(
                     s.signer_capacity.strip() if s.signer_capacity and s.signer_capacity.strip() else None,
                     s.signature_method.upper(),
                     bool(s.send_copy_on_complete),
+                    bool(s.invite_to_register),
                     token_hash,
                     token_enc,
                     initial_status,
@@ -743,6 +754,7 @@ async def create_workflow(
                     signature_method=s.signature_method.upper(),
                     settings=settings,
                     message=clean_message,
+                    invite_to_register=bool(s.invite_to_register),
                 )
                 created_links.append(
                     {
@@ -765,6 +777,57 @@ async def create_workflow(
         wf_item = await _load_workflow_item(conn, wf_id, actor.tenant_id)
 
     return {"workflow": wf_item.model_dump(mode="json"), "active_links": created_links}
+
+
+@router.get("/v1/workflows/inbox")
+async def list_pending_inbox_signatures(
+    actor: AuthenticatedActor = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+) -> list[dict]:
+    """Lista las solicitudes de firma pendientes dirigidas al correo del usuario autenticado."""
+    pool = get_db_pool()
+    if pool is None:
+        return []
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT sw.id::text, sw.title, sw.document_type, t.name,
+                   ws.signature_method, ws.signer_capacity, ws.step_order,
+                   ws.token_enc, sw.expires_at, sw.created_at
+            FROM workflow_signers ws
+            JOIN signing_workflows sw ON sw.id = ws.workflow_id
+            JOIN tenants t ON t.id = sw.tenant_id
+            WHERE LOWER(ws.signer_email) = LOWER(%s)
+              AND ws.status = 'PENDING'
+              AND sw.status IN ('PENDING', 'IN_PROGRESS')
+            ORDER BY sw.created_at DESC
+            LIMIT 30
+            """,
+            (actor.email,),
+        )
+        rows = await cur.fetchall()
+
+    base_url = settings.frontend_base_url.rstrip("/")
+    items: list[dict] = []
+    for wf_id, title, doc_type, org_name, method, capacity, step_ord, t_enc, exp_at, created_at in rows:
+        raw_token = _decrypt_raw_token(t_enc, settings)
+        items.append(
+            {
+                "workflow_id": wf_id,
+                "title": title,
+                "document_type": doc_type,
+                "sender_org": org_name,
+                "signature_method": method,
+                "signer_capacity": capacity,
+                "step_order": int(step_ord),
+                "sign_path": f"/sign/{raw_token}" if raw_token else None,
+                "sign_url": f"{base_url}/sign/{raw_token}" if raw_token else None,
+                "expires_at": exp_at.isoformat() if exp_at else None,
+                "created_at": created_at.isoformat() if created_at else None,
+            }
+        )
+    return items
 
 
 @router.get("/v1/workflows", response_model=list[WorkflowItem])

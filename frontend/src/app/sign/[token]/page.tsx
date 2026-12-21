@@ -511,6 +511,15 @@ export default function PublicSignPage() {
                         SHA-256: {successInfo.sha256}
                       </p>
                     )}
+                    <div className="mt-3 border-t border-[#A7F3D0] pt-2.5 text-[11px] text-[#0F172A]">
+                      ¿Quieres guardar tus documentos y ver tus firmas pendientes en un solo lugar?{" "}
+                      <Link
+                        href={`/register?email=${encodeURIComponent(ctx.signer_email)}&name=${encodeURIComponent(ctx.signer_name)}`}
+                        className="font-semibold text-[#0284C7] underline hover:text-[#0369A1]"
+                      >
+                        Crea tu cuenta gratis en FideSign →
+                      </Link>
+                    </div>
                   </div>
                 )}
 

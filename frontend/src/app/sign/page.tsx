@@ -69,6 +69,7 @@ interface StepSignerDraft {
   signer_capacity?: string;
   signature_method: "EFIRMA_SAT" | "SIMPLE_SIGNATURE" | "SIMPLE_KYC";
   send_copy_on_complete: boolean;
+  invite_to_register?: boolean;
   box_json?: {
     page: number;
     x1: number;
@@ -450,6 +451,7 @@ export default function SignDocumentsPage() {
         signer_capacity: s.signer_capacity?.trim() || null,
         signature_method: s.signature_method,
         send_copy_on_complete: s.send_copy_on_complete,
+        invite_to_register: Boolean(s.invite_to_register),
         box_json: placementMode === "MANUAL_COORDS" ? s.box_json || null : null,
       }))
     );
@@ -1383,6 +1385,19 @@ export default function SignDocumentsPage() {
                                   className="rounded border-[#CBD5E1]"
                                 />
                                 Enviar copia del PDF firmado a este firmante al completar
+                              </label>
+                              <label className="flex items-center gap-2 text-[11px] text-[#475569]">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(sig.invite_to_register)}
+                                  onChange={(e) =>
+                                    updateSigner(sIdx, j, {
+                                      invite_to_register: e.target.checked,
+                                    })
+                                  }
+                                  className="rounded border-[#CBD5E1]"
+                                />
+                                Invitar al firmante a registrarse gratis en FideSign (opcional)
                               </label>
                             </div>
                           ))}

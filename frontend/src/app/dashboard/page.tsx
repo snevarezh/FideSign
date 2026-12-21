@@ -16,8 +16,10 @@ import {
   getTenantSettings,
   listApiKeys,
   listDeletionCertificates,
+  listMyPendingSignatures,
   listTenantDocuments,
   logoutSession,
+  PendingInboxSignatureItem,
   purgeTenantExpiredFiles,
   requestTrashChallenge,
   resetRetentionPolicies,
@@ -37,6 +39,7 @@ export default function DashboardPage() {
   const [session, setSession] = useState<UserSession | null>(null);
   const [docs, setDocs] = useState<TenantDocumentItem[]>([]);
   const [trashedDocs, setTrashedDocs] = useState<TenantDocumentItem[]>([]);
+  const [pendingInbox, setPendingInbox] = useState<PendingInboxSignatureItem[]>([]);
   const [showDocTrash, setShowDocTrash] = useState(false);
   const [keys, setKeys] = useState<ApiKeyListItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -81,19 +84,21 @@ export default function DashboardPage() {
         : String(me.retention_days)
     );
 
-    const [docList, trashList, keyList, tSettings, policyList, certList] = await Promise.all([
+    const [docList, trashList, keyList, tSettings, policyList, certList, inboxList] = await Promise.all([
       listTenantDocuments(false),
       listTenantDocuments(true).catch(() => []),
       listApiKeys(),
       getTenantSettings().catch(() => null),
       getRetentionPolicies().catch(() => []),
       listDeletionCertificates().catch(() => []),
+      listMyPendingSignatures().catch(() => []),
     ]);
     setDocs(docList);
     setTrashedDocs(trashList);
     setKeys(keyList);
     setPolicies(policyList);
     setDeletionCerts(certList);
+    setPendingInbox(inboxList);
     if (tSettings) {
       setCustodyMode(tSettings.storage_custody_mode);
       setKycRetentionDays(tSettings.kyc_retention_days);
@@ -338,6 +343,48 @@ export default function DashboardPage() {
                   </span>
                 );
               })}
+            </div>
+          </section>
+        )}
+
+        {pendingInbox.length > 0 && (
+          <section className="space-y-3 rounded-[12px] border border-[#0284C7]/40 bg-[#F0F9FF] p-5 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-display text-base font-bold text-[#0F172A]">
+                Pendientes por mi firma ({pendingInbox.length})
+              </h2>
+              <span className="rounded-full bg-[#E0F2FE] px-2.5 py-0.5 text-[11px] font-semibold text-[#0284C7]">
+                Solicitudes dirigidas a {session?.email}
+              </span>
+            </div>
+            <div className="divide-y divide-[#BAE6FD] rounded-[10px] border border-[#BAE6FD] bg-white">
+              {pendingInbox.map((item) => (
+                <div
+                  key={item.workflow_id}
+                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
+                >
+                  <div className="space-y-0.5">
+                    <div className="font-semibold text-[#0F172A]">{item.title}</div>
+                    <div className="text-[11px] text-[#475569]">
+                      Enviado por <strong>{item.sender_org}</strong>
+                      {item.signer_capacity ? ` · Calidad: ${item.signer_capacity}` : ""} ·{" "}
+                      {item.signature_method === "EFIRMA_SAT"
+                        ? "e.firma (SAT)"
+                        : item.signature_method === "SIMPLE_KYC"
+                        ? "Firma Simple (OTP) + INE/Selfie"
+                        : "Firma Simple (OTP)"}
+                    </div>
+                  </div>
+                  {item.sign_path && (
+                    <Link
+                      href={item.sign_path}
+                      className="rounded-[10px] bg-[#0284C7] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0369A1]"
+                    >
+                      Firmar ahora →
+                    </Link>
+                  )}
+                </div>
+              ))}
             </div>
           </section>
         )}

@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { GoogleLogoIcon } from "@/components/GoogleLogoIcon";
 import { SiteHeader } from "@/components/SiteHeader";
 import { getGoogleLoginUrl, registerAccount } from "@/lib/api";
@@ -41,6 +41,27 @@ export default function RegisterPage() {
   const [sentMessage, setSentMessage] = useState<string | null>(null);
   const [devVerifyUrl, setDevVerifyUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const sp = new URLSearchParams(window.location.search);
+    const qEmail = sp.get("email");
+    const qName = sp.get("name");
+    if (qEmail) setEmail(qEmail);
+    if (qName) {
+      const parts = qName.trim().split(/\s+/).filter(Boolean);
+      if (parts.length >= 3) {
+        setLastName2(parts[parts.length - 1]);
+        setLastName1(parts[parts.length - 2]);
+        setFirstName(parts.slice(0, -2).join(" "));
+      } else if (parts.length === 2) {
+        setFirstName(parts[0]);
+        setLastName1(parts[1]);
+      } else if (parts.length === 1) {
+        setFirstName(parts[0]);
+      }
+    }
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

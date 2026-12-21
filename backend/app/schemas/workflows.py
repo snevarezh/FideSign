@@ -27,6 +27,7 @@ class WorkflowSignerCreate(BaseModel):
     signer_capacity: str | None = Field(default=None, max_length=120)
     signature_method: str = "EFIRMA_SAT"  # EFIRMA_SAT | SIMPLE_SIGNATURE | SIMPLE_KYC
     send_copy_on_complete: bool = True
+    invite_to_register: bool = False
     box_json: SignerBoxSpec | None = None
 
 
@@ -58,6 +59,7 @@ class WorkflowSignerItem(BaseModel):
     signer_capacity: str | None = None
     signature_method: str
     send_copy_on_complete: bool = True
+    invite_to_register: bool = False
     status: str  # WAITING | PENDING | SIGNED | DECLINED | SKIPPED | CANCELLED
     box_json: dict | None = None
     signed_at: datetime | None = None

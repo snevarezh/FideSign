@@ -534,6 +534,7 @@ CREATE INDEX IF NOT EXISTS idx_signer_kyc_workflow ON signer_kyc_evidences(workf
 
 -- Calidad con la que firma cada participante (ej. Representante Legal, Arrendatario, Testigo)
 ALTER TABLE workflow_signers ADD COLUMN IF NOT EXISTS signer_capacity VARCHAR(120);
+ALTER TABLE workflow_signers ADD COLUMN IF NOT EXISTS invite_to_register BOOLEAN NOT NULL DEFAULT FALSE;
 
 -- Solicitudes y emisión de Dictámenes Técnicos Criptográficos Formales (Nivel 2)
 CREATE TABLE IF NOT EXISTS technical_opinions (
