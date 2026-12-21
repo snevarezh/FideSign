@@ -23,6 +23,7 @@ from app.services.audit_report import render_evidence_report_pdf
 from app.services.auth import AuthenticatedActor, get_current_user, hash_secret
 from app.services.email import get_email_provider
 from app.services.evidence_store import db_get_evidence_by_uuid
+from app.services.org_summary import get_organization_summary
 from app.services.deletion_certificate import (
     create_deletion_certificate,
     generate_variable_challenge_word,
@@ -419,6 +420,22 @@ def _require_tenant_admin(actor: AuthenticatedActor) -> None:
         is_tenant_admin(actor.role, actor.is_superadmin),
         "administrar la empresa, usuarios internos o políticas de retención",
     )
+
+
+@router.get("/organization-summary")
+async def get_my_organization_summary(
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> dict:
+    """Devuelve la ficha ejecutiva de la organización para el Administrador/Owner."""
+    _require_tenant_admin(actor)
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+    async with pool.connection() as conn:
+        summary = await get_organization_summary(conn, tenant_id=actor.tenant_id)
+    if summary is None:
+        raise HTTPException(status_code=404, detail="Organización no encontrada.")
+    return summary
 
 
 @router.get("/retention-policies", response_model=list[RetentionPolicyItem])

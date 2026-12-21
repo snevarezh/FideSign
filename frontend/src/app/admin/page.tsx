@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import { OrganizationSummaryCard } from "@/components/OrganizationSummaryCard";
 import { SiteHeader } from "@/components/SiteHeader";
 import { UserErasureModal } from "@/components/UserErasureModal";
 import {
@@ -10,12 +11,17 @@ import {
   AdminTechnicalOpinionItem,
   bulkImportAdminUsers,
   BulkImportUsersResult,
+  createAdminTenant,
   createAdminUser,
   getAdminOverview,
+  getAdminTenantSummary,
   getAdminUsersCsvTemplateUrl,
   getCurrentSession,
   issueAdminOpinion,
   listAdminOpinions,
+  OrganizationSummaryResponse,
+  OrgPresetPreview,
+  previewAdminOrgPreset,
   topupTenantCreditsAdmin,
   updateAdminTenant,
   updateAdminUser,
@@ -43,6 +49,21 @@ export default function AdminPage() {
   const [bulkFile, setBulkFile] = useState<File | null>(null);
   const [bulkImporting, setBulkImporting] = useState(false);
   const [bulkResult, setBulkResult] = useState<BulkImportUsersResult | null>(null);
+
+  // Alta independiente de Organizaciones (3 preguntas de perfilamiento) + Ficha ejecutiva
+  const [orgName, setOrgName] = useState("");
+  const [orgRfc, setOrgRfc] = useState("");
+  const [orgSizeTier, setOrgSizeTier] = useState<"SOLO" | "PYME" | "ENTERPRISE">("PYME");
+  const [orgIndustry, setOrgIndustry] = useState<
+    "GENERAL" | "FINTECH_REAL_ESTATE" | "HR_LEGAL" | "HEALTH_TECH"
+  >("GENERAL");
+  const [orgCustody, setOrgCustody] = useState<"FIDESIGN_GCS" | "CLIENT_OWN_REPO">("FIDESIGN_GCS");
+  const [orgInitialCredit, setOrgInitialCredit] = useState("0");
+  const [orgPreset, setOrgPreset] = useState<OrgPresetPreview | null>(null);
+  const [creatingOrg, setCreatingOrg] = useState(false);
+  const [selectedTenantSummary, setSelectedTenantSummary] =
+    useState<OrganizationSummaryResponse | null>(null);
+  const [loadingSummaryId, setLoadingSummaryId] = useState<string | null>(null);
 
   const loadAdmin = async () => {
     const me = await getCurrentSession();
@@ -153,6 +174,63 @@ export default function AdminPage() {
     }
   };
 
+  useEffect(() => {
+    if (!session) return;
+    let active = true;
+    previewAdminOrgPreset({
+      size_tier: orgSizeTier,
+      industry: orgIndustry,
+      custody_preference: orgCustody,
+    })
+      .then((res) => {
+        if (active) setOrgPreset(res);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [session, orgSizeTier, orgIndustry, orgCustody]);
+
+  const handleCreateOrganization = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!orgName.trim()) return;
+    setCreatingOrg(true);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      const created = await createAdminTenant({
+        name: orgName.trim(),
+        rfc: orgRfc.trim() || undefined,
+        size_tier: orgSizeTier,
+        industry: orgIndustry,
+        custody_preference: orgCustody,
+        initial_credit_mxn: parseFloat(orgInitialCredit) || 0,
+      });
+      setOrgName("");
+      setOrgRfc("");
+      setOrgInitialCredit("0");
+      setOverview(await getAdminOverview());
+      setStatusMsg(`Organización "${created.name}" creada con plan ${created.plan.toUpperCase()}.`);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "No se pudo crear la organización.");
+    } finally {
+      setCreatingOrg(false);
+    }
+  };
+
+  const handleOpenTenantSummary = async (tenantId: string) => {
+    setLoadingSummaryId(tenantId);
+    setError(null);
+    try {
+      const summary = await getAdminTenantSummary(tenantId);
+      setSelectedTenantSummary(summary);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "No se pudo cargar la ficha ejecutiva.");
+    } finally {
+      setLoadingSummaryId(null);
+    }
+  };
+
   const handleTopupCredits = async (tenantId: string, tenantName: string) => {
     const raw = window.prompt(`Monto en MXN a abonar a "${tenantName}":`, "500");
     if (!raw) return;
@@ -221,6 +299,118 @@ export default function AdminPage() {
 
         {overview && (
           <>
+            {/* Alta independiente de Organización (3 preguntas de perfilamiento) */}
+            <section className="space-y-4 rounded-[12px] border border-[#CBD5E1] bg-white p-6 shadow-xs">
+              <div>
+                <h2 className="font-display text-base font-bold text-[#0F172A]">
+                  Nueva Organización (Alta Independiente con Perfilamiento)
+                </h2>
+                <p className="text-xs text-slate-600">
+                  Crea una empresa sin ligarla todavía a un usuario. Responde 3 preguntas rápidas para que el sistema sugiera la configuración ideal.
+                </p>
+              </div>
+              <form onSubmit={handleCreateOrganization} className="space-y-4">
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <input
+                    type="text"
+                    required
+                    value={orgName}
+                    onChange={(e) => setOrgName(e.target.value)}
+                    placeholder="Nombre o Razón Social *"
+                    className="rounded-[10px] border border-[#CBD5E1] px-3 py-2 text-xs"
+                  />
+                  <input
+                    type="text"
+                    value={orgRfc}
+                    onChange={(e) => setOrgRfc(e.target.value)}
+                    placeholder={orgSizeTier === "SOLO" ? "RFC (opcional para persona física)" : "RFC de la empresa"}
+                    className="rounded-[10px] border border-[#CBD5E1] px-3 py-2 font-mono text-xs uppercase"
+                  />
+                  <input
+                    type="number"
+                    min="0"
+                    step="50"
+                    value={orgInitialCredit}
+                    onChange={(e) => setOrgInitialCredit(e.target.value)}
+                    placeholder="Saldo inicial MXN (opcional)"
+                    className="rounded-[10px] border border-[#CBD5E1] px-3 py-2 font-mono text-xs"
+                  />
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <label className="space-y-1 text-xs">
+                    <span className="font-semibold text-[#0F172A]">1. ¿Cómo operará?</span>
+                    <select
+                      value={orgSizeTier}
+                      onChange={(e) => setOrgSizeTier(e.target.value as "SOLO" | "PYME" | "ENTERPRISE")}
+                      className="w-full rounded-[10px] border border-[#CBD5E1] bg-white px-2.5 py-2 text-xs"
+                    >
+                      <option value="SOLO">Solo yo (Independiente / Persona Física)</option>
+                      <option value="PYME">Equipo / PyME (2 a 25 colaboradores)</option>
+                      <option value="ENTERPRISE">Corporativo / Alto Volumen (+25)</option>
+                    </select>
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-semibold text-[#0F172A]">2. Giro o industria principal</span>
+                    <select
+                      value={orgIndustry}
+                      onChange={(e) =>
+                        setOrgIndustry(
+                          e.target.value as
+                            | "GENERAL"
+                            | "FINTECH_REAL_ESTATE"
+                            | "HR_LEGAL"
+                            | "HEALTH_TECH"
+                        )
+                      }
+                      className="w-full rounded-[10px] border border-[#CBD5E1] bg-white px-2.5 py-2 text-xs"
+                    >
+                      <option value="GENERAL">Servicios / Comercio / General</option>
+                      <option value="FINTECH_REAL_ESTATE">Financiero / Crédito / Inmobiliario</option>
+                      <option value="HR_LEGAL">RR.HH. / Legal / Corporativo</option>
+                      <option value="HEALTH_TECH">Salud / Tecnología / Datos Sensibles</option>
+                    </select>
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-semibold text-[#0F172A]">3. Resguardo de documentos</span>
+                    <select
+                      value={orgCustody}
+                      onChange={(e) => setOrgCustody(e.target.value as "FIDESIGN_GCS" | "CLIENT_OWN_REPO")}
+                      className="w-full rounded-[10px] border border-[#CBD5E1] bg-white px-2.5 py-2 text-xs"
+                    >
+                      <option value="FIDESIGN_GCS">Bóveda FideSign (GCS cifrado)</option>
+                      <option value="CLIENT_OWN_REPO">Repositorio propio del cliente</option>
+                    </select>
+                  </label>
+                </div>
+
+                {orgPreset && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[#0284C7]/30 bg-[#E0F2FE]/40 px-4 py-3 text-xs">
+                    <div className="space-y-0.5 text-[#0F172A]">
+                      <div>
+                        <strong>Configuración sugerida:</strong> Plan{" "}
+                        <span className="font-mono font-bold uppercase text-[#0284C7]">{orgPreset.plan}</span> ·
+                        Retención <strong>{orgPreset.retention_days} días</strong> · Eliminación{" "}
+                        <strong>{orgPreset.deletion_mode}</strong> · KYC{" "}
+                        <strong>{orgPreset.kyc_retention_days} días</strong>
+                      </div>
+                      <div className="text-[11px] text-slate-600">
+                        Firma recomendada: {orgPreset.recommended_signature_method} · Roles iniciales:{" "}
+                        <span className="font-mono">{orgPreset.recommended_roles.join(", ")}</span>
+                      </div>
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={creatingOrg}
+                      className="rounded-[10px] bg-[#0F172A] px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      {creatingOrg ? "Creando..." : "+ Crear Organización"}
+                    </button>
+                  </div>
+                )}
+              </form>
+            </section>
+
             {/* Alta rápida de usuario / organización */}
             <section className="space-y-4 rounded-[12px] border border-[#CBD5E1] bg-white p-6 shadow-xs">
               <h2 className="font-display text-base font-bold text-[#0F172A]">
@@ -401,12 +591,29 @@ export default function AdminPage() {
                           >
                             + Saldo
                           </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenTenantSummary(t.tenant_id)}
+                            disabled={loadingSummaryId === t.tenant_id}
+                            className="rounded-[10px] border border-[#0284C7] bg-[#E0F2FE]/50 px-2.5 py-1 text-xs font-semibold text-[#0284C7] hover:bg-[#E0F2FE]"
+                          >
+                            {loadingSummaryId === t.tenant_id ? "..." : "Ver ficha"}
+                          </button>
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
+
+              {selectedTenantSummary && (
+                <div className="mt-4">
+                  <OrganizationSummaryCard
+                    summary={selectedTenantSummary}
+                    onClose={() => setSelectedTenantSummary(null)}
+                  />
+                </div>
+              )}
             </section>
 
             {/* Usuarios y Roles */}

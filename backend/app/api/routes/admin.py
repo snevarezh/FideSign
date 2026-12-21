@@ -19,6 +19,11 @@ from app.services.audit_report import render_evidence_report_pdf
 from app.services.auth import AuthenticatedActor, require_superadmin
 from app.services.email import get_email_provider
 from app.services.evidence_store import db_get_evidence_by_uuid
+from app.services.org_summary import (
+    create_organization_with_preset,
+    get_organization_summary,
+    resolve_org_preset,
+)
 from app.services.plans import PLAN_CATALOG
 from app.services.rbac import ALL_VALID_ROLES, normalize_role
 from app.services.user_bulk_import import build_users_csv_template, process_users_csv_import
@@ -115,6 +120,83 @@ async def get_admin_overview(
         available_plans=VALID_PLANS,
         available_roles=VALID_ROLES,
     )
+
+
+@router.get("/tenants/preset-preview")
+async def preview_org_preset_admin(
+    size_tier: str = "PYME",
+    industry: str = "GENERAL",
+    custody_preference: str = "FIDESIGN_GCS",
+    _admin: AuthenticatedActor = Depends(require_superadmin),
+) -> dict:
+    """Devuelve la configuración recomendada según las 3 preguntas de perfilamiento."""
+    return resolve_org_preset(
+        size_tier=size_tier,
+        industry=industry,
+        custody_preference=custody_preference,
+    )
+
+
+class AdminTenantCreateRequest(BaseModel):
+    name: str
+    rfc: str | None = None
+    size_tier: str = "PYME"
+    industry: str = "GENERAL"
+    custody_preference: str = "FIDESIGN_GCS"
+    plan: str | None = None
+    deletion_mode: str | None = None
+    retention_days: int | None = None
+    kyc_retention_days: int | None = None
+    initial_credit_mxn: float = 0.0
+
+
+@router.post("/tenants")
+async def create_tenant_admin(
+    payload: AdminTenantCreateRequest,
+    admin: AuthenticatedActor = Depends(require_superadmin),
+) -> dict:
+    """Crea una organización independiente aplicando el perfilamiento de 3 preguntas."""
+    if not payload.name.strip():
+        raise HTTPException(status_code=400, detail="El nombre o razón social es obligatorio.")
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    actor_uuid = admin.user_id if not admin.user_id.startswith("apikey:") else None
+    async with pool.connection() as conn:
+        try:
+            return await create_organization_with_preset(
+                conn,
+                name=payload.name.strip(),
+                rfc=payload.rfc,
+                size_tier=payload.size_tier,
+                industry=payload.industry,
+                custody_preference=payload.custody_preference,
+                plan_override=payload.plan,
+                deletion_mode_override=payload.deletion_mode,
+                retention_days_override=payload.retention_days,
+                kyc_retention_days_override=payload.kyc_retention_days,
+                initial_credit_mxn=payload.initial_credit_mxn,
+                actor_user_id=actor_uuid,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/tenants/{tenant_id}/summary")
+async def get_tenant_summary_admin(
+    tenant_id: str,
+    _admin: AuthenticatedActor = Depends(require_superadmin),
+) -> dict:
+    """Devuelve la ficha ejecutiva completa de una organización para el SuperAdmin."""
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+    async with pool.connection() as conn:
+        summary = await get_organization_summary(conn, tenant_id=tenant_id)
+    if summary is None:
+        raise HTTPException(status_code=404, detail="Organización no encontrada.")
+    return summary
 
 
 @router.patch("/tenants/{tenant_id}", response_model=AdminTenantItem)

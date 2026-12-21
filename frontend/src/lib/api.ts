@@ -2230,3 +2230,132 @@ export async function deleteExternalContact(contactId: string): Promise<void> {
     throw new Error("No se pudo eliminar el contacto externo.");
   }
 }
+
+export interface OrgPresetPreview {
+  size_tier: string;
+  industry: string;
+  plan: string;
+  storage_custody_mode: "FIDESIGN_GCS" | "CLIENT_OWN_REPO";
+  deletion_mode: "AUTO" | "MANUAL_ALERTS";
+  retention_days: number;
+  kyc_retention_days: number;
+  vault_template_key: string;
+  recommended_signature_method: string;
+  recommended_roles: string[];
+}
+
+export interface OrganizationSummaryResponse {
+  tenant: {
+    tenant_id: string;
+    name: string;
+    rfc?: string | null;
+    plan: string;
+    retention_days?: number | null;
+    storage_custody_mode: string;
+    deletion_mode: string;
+    kyc_retention_days: number;
+    created_at?: string | null;
+  };
+  users: {
+    total: number;
+    active: number;
+    verified: number;
+    pending_verification: number;
+    blocked_lfpdppp: number;
+    erased: number;
+    by_role: Record<string, number>;
+    external_contacts: number;
+  };
+  documents: {
+    signed_completed: number;
+    signed_this_month: number;
+    in_progress: number;
+    canceled_or_declined: number;
+    in_trash: number;
+    signatures_this_month: number;
+    signatures_quota: number;
+    signatures_pct: number;
+    approvals_this_month: number;
+  };
+  credits: {
+    available_mxn: number;
+    used_this_month_mxn: number;
+    used_total_mxn: number;
+    topup_total_mxn: number;
+  };
+  storage: {
+    used_mb: number;
+    quota_mb?: number | null;
+    extra_storage_gb: number;
+    storage_pct: number;
+    vault_active_files: number;
+    vault_folders: number;
+  };
+  compliance: {
+    active_kyc_evidences: number;
+    deletion_certificates: number;
+    active_api_keys: number;
+  };
+  alerts: string[];
+}
+
+export async function previewAdminOrgPreset(params: {
+  size_tier: string;
+  industry: string;
+  custody_preference: string;
+}): Promise<OrgPresetPreview> {
+  const qs = new URLSearchParams(params).toString();
+  const response = await fetch(`${API_BASE_URL}/v1/admin/tenants/preset-preview?${qs}`, {
+    credentials: "include",
+    cache: "no-store",
+  });
+  if (!response.ok) throw new Error("No se pudo calcular la configuración sugerida.");
+  return response.json() as Promise<OrgPresetPreview>;
+}
+
+export async function createAdminTenant(payload: {
+  name: string;
+  rfc?: string;
+  size_tier: string;
+  industry: string;
+  custody_preference: string;
+  plan?: string;
+  deletion_mode?: string;
+  retention_days?: number;
+  kyc_retention_days?: number;
+  initial_credit_mxn?: number;
+}): Promise<{ tenant_id: string; name: string; plan: string }> {
+  const response = await fetch(`${API_BASE_URL}/v1/admin/tenants`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const err = (await response.json().catch(() => null)) as { detail?: string } | null;
+    throw new Error(err?.detail || "No se pudo crear la organización.");
+  }
+  return response.json();
+}
+
+export async function getAdminTenantSummary(
+  tenantId: string
+): Promise<OrganizationSummaryResponse> {
+  const response = await fetch(
+    `${API_BASE_URL}/v1/admin/tenants/${encodeURIComponent(tenantId)}/summary`,
+    { credentials: "include", cache: "no-store" }
+  );
+  if (!response.ok) {
+    throw new Error("No se pudo cargar la ficha ejecutiva de la organización.");
+  }
+  return response.json() as Promise<OrganizationSummaryResponse>;
+}
+
+export async function getTenantOrganizationSummary(): Promise<OrganizationSummaryResponse | null> {
+  const response = await fetch(`${API_BASE_URL}/v1/tenant/organization-summary`, {
+    credentials: "include",
+    cache: "no-store",
+  });
+  if (!response.ok) return null;
+  return response.json() as Promise<OrganizationSummaryResponse>;
+}

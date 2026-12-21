@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import { OrganizationSummaryCard } from "@/components/OrganizationSummaryCard";
 import { SiteHeader } from "@/components/SiteHeader";
 import { UserErasureModal } from "@/components/UserErasureModal";
 import {
@@ -19,6 +20,7 @@ import {
   getCurrentSession,
   getRetentionPolicies,
   getTenantRetentionAlerts,
+  getTenantOrganizationSummary,
   getTenantSettings,
   getTenantStorage,
   getTenantUsersCsvTemplateUrl,
@@ -29,6 +31,7 @@ import {
   listTenantDocuments,
   listTenantUsers,
   logoutSession,
+  OrganizationSummaryResponse,
   PendingInboxSignatureItem,
   purgeTenantExpiredFiles,
   requestTrashChallenge,
@@ -98,6 +101,7 @@ export default function DashboardPage() {
   const [deletionMode, setDeletionMode] = useState<"AUTO" | "MANUAL_ALERTS">("AUTO");
   const [kycRetentionDays, setKycRetentionDays] = useState<number>(90);
   const [storageInfo, setStorageInfo] = useState<TenantStorageInfo | null>(null);
+  const [orgSummary, setOrgSummary] = useState<OrganizationSummaryResponse | null>(null);
   const [retentionAlerts, setRetentionAlerts] = useState<RetentionAlertItem[]>([]);
   const [savingSettings, setSavingSettings] = useState(false);
   const [purging, setPurging] = useState(false);
@@ -123,7 +127,7 @@ export default function DashboardPage() {
         : String(me.retention_days)
     );
 
-    const [docList, trashList, keyList, tSettings, policyList, certList, inboxList, tUsers, extList, stInfo, rAlerts] = await Promise.all([
+    const [docList, trashList, keyList, tSettings, policyList, certList, inboxList, tUsers, extList, stInfo, rAlerts, summaryData] = await Promise.all([
       listTenantDocuments(false),
       listTenantDocuments(true).catch(() => []),
       listApiKeys(),
@@ -135,6 +139,7 @@ export default function DashboardPage() {
       listExternalContacts().catch(() => []),
       getTenantStorage().catch(() => null),
       getTenantRetentionAlerts().catch(() => []),
+      getTenantOrganizationSummary().catch(() => null),
     ]);
     setDocs(docList);
     setTrashedDocs(trashList);
@@ -146,6 +151,7 @@ export default function DashboardPage() {
     setExternalContacts(extList);
     setStorageInfo(stInfo);
     setRetentionAlerts(rAlerts);
+    setOrgSummary(summaryData);
     if (tSettings) {
       setCustodyMode(tSettings.storage_custody_mode);
       setDeletionMode(tSettings.deletion_mode || "AUTO");
@@ -1101,6 +1107,16 @@ export default function DashboardPage() {
           </div>
         )}
       </section>
+
+      {/* Resumen Ejecutivo de la Organización (solo OWNER / ADMIN / SUPERADMIN) */}
+      {orgSummary && (
+        <section>
+          <OrganizationSummaryCard
+            summary={orgSummary}
+            title={`Ficha Ejecutiva · ${orgSummary.tenant.name}`}
+          />
+        </section>
+      )}
 
       {/* Usuarios de la Empresa, Roles RBAC, Carga Masiva CSV y Contactos Externos */}
       {session && ["OWNER", "ADMIN", "SUPERADMIN", "REPO_MANAGER", "OPERATOR_SENDER"].includes(session.role) && (
