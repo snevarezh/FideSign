@@ -420,10 +420,26 @@ export default function PublicSignPage() {
                     Abrir PDF en nueva pestaña
                   </a>
                 </div>
+                <div className="md:hidden rounded-[10px] border border-[#BAE6FD] bg-[#F0F9FF] p-4 text-xs text-[#0369A1] space-y-2.5">
+                  <p className="font-semibold text-[#0F172A]">
+                    Revisa el documento antes de firmar
+                  </p>
+                  <p>
+                    En dispositivos móviles, el PDF se abre en una pestaña aparte para evitar que el visor del teléfono oculte los pasos de firma de FideSign.
+                  </p>
+                  <a
+                    href={getSignPdfUrl(rawToken)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-block rounded-[8px] bg-[#0284C7] px-4 py-2 text-xs font-semibold text-white"
+                  >
+                    Abrir PDF para revisar ↗
+                  </a>
+                </div>
                 <iframe
-                  src={getSignPdfUrl(rawToken)}
+                  src={`${getSignPdfUrl(rawToken)}#toolbar=0`}
                   title="Vista previa del documento PDF"
-                  className="h-[620px] w-full rounded-[8px] border border-[#CBD5E1] bg-[#F1F5F9]"
+                  className="hidden md:block h-[620px] w-full rounded-[8px] border border-[#CBD5E1] bg-[#F1F5F9]"
                 />
               </div>
             </div>
