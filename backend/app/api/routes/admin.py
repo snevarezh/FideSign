@@ -15,6 +15,13 @@ from app.schemas.iam import (
     AdminUserItem,
     AdminUserUpdate,
 )
+from app.services.audit_logs import (
+    archive_audit_logs_to_gcs,
+    list_audit_batches,
+    list_audit_logs,
+    record_security_event,
+    verify_audit_batch_integrity,
+)
 from app.services.audit_report import render_evidence_report_pdf
 from app.services.auth import AuthenticatedActor, require_superadmin
 from app.services.email import get_email_provider
@@ -165,7 +172,7 @@ async def create_tenant_admin(
     actor_uuid = admin.user_id if not admin.user_id.startswith("apikey:") else None
     async with pool.connection() as conn:
         try:
-            return await create_organization_with_preset(
+            created = await create_organization_with_preset(
                 conn,
                 name=payload.name.strip(),
                 rfc=payload.rfc,
@@ -179,6 +186,20 @@ async def create_tenant_admin(
                 initial_credit_mxn=payload.initial_credit_mxn,
                 actor_user_id=actor_uuid,
             )
+            await record_security_event(
+                conn,
+                action="ADMIN_TENANT_CREATED",
+                scope="PLATFORM",
+                tenant_id=created["tenant_id"],
+                actor_user_id=admin.user_id,
+                actor_email=admin.email,
+                actor_role=admin.role,
+                target_type="tenant",
+                target_id=created["tenant_id"],
+                metadata={"name": created["name"], "plan": created["plan"]},
+            )
+            await conn.commit()
+            return created
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -706,5 +727,83 @@ async def bulk_import_admin_users(
             actor_user_id=inviter_uuid,
             allow_internal=True,
         )
+        await record_security_event(
+            conn,
+            action="ADMIN_USERS_BULK_IMPORTED",
+            scope="PLATFORM",
+            tenant_id=tenant_id,
+            actor_user_id=admin.user_id,
+            actor_email=admin.email,
+            actor_role=admin.role,
+            target_type="tenant",
+            target_id=tenant_id,
+            metadata={
+                "created_internal": result["created_internal"],
+                "created_external": result["created_external"],
+                "updated": result["updated"],
+            },
+        )
         await conn.commit()
     return result
+
+
+@router.get("/audit-logs")
+async def get_admin_audit_logs(
+    scope: str = "ALL",
+    tenant_id: str | None = None,
+    action: str | None = None,
+    limit: int = 120,
+    _admin: AuthenticatedActor = Depends(require_superadmin),
+) -> list[dict]:
+    """Consulta global de eventos de auditoría (plataforma y tenants)."""
+    pool = get_db_pool()
+    if pool is None:
+        return []
+    async with pool.connection() as conn:
+        return await list_audit_logs(
+            conn,
+            tenant_id=tenant_id,
+            scope=scope,
+            action_filter=action,
+            limit=limit,
+        )
+
+
+@router.get("/audit-batches")
+async def get_admin_audit_batches(
+    scope: str = "ALL",
+    tenant_id: str | None = None,
+    _admin: AuthenticatedActor = Depends(require_superadmin),
+) -> list[dict]:
+    """Lista global de lotes .jsonl.gz archivados en GCS."""
+    pool = get_db_pool()
+    if pool is None:
+        return []
+    async with pool.connection() as conn:
+        return await list_audit_batches(conn, tenant_id=tenant_id, scope=scope)
+
+
+@router.post("/audit-batches/{batch_id}/verify")
+async def verify_admin_audit_batch(
+    batch_id: str,
+    _admin: AuthenticatedActor = Depends(require_superadmin),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """Verifica SHA-256 y cadena completa de un lote en GCS."""
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+    async with pool.connection() as conn:
+        res = await verify_audit_batch_integrity(conn, settings, batch_id=batch_id)
+    if not res.get("found"):
+        raise HTTPException(status_code=404, detail="Lote no encontrado.")
+    return res
+
+
+@router.post("/audit-batches/archive-now")
+async def archive_admin_audit_now(
+    _admin: AuthenticatedActor = Depends(require_superadmin),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """Archiva manualmente todos los eventos pendientes hacia GCS (.jsonl.gz)."""
+    return await archive_audit_logs_to_gcs(settings=settings, force_all=True)

@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import { AuditLogViewer } from "@/components/AuditLogViewer";
 import { OrganizationSummaryCard } from "@/components/OrganizationSummaryCard";
 import { SiteHeader } from "@/components/SiteHeader";
 import { UserErasureModal } from "@/components/UserErasureModal";
@@ -1477,6 +1478,11 @@ export default function DashboardPage() {
             )}
           </div>
         </section>
+      )}
+
+      {/* Bitácora Inmutable de Auditoría de la Organización (autoservicio) */}
+      {session && ["OWNER", "ADMIN", "AUDITOR_VIEWER", "SUPERADMIN"].includes(session.role) && (
+        <AuditLogViewer adminScope={false} />
       )}
       </main>
 

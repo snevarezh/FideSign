@@ -19,6 +19,14 @@ from app.schemas.iam import (
     TenantSettingsResponse,
     TenantSettingsUpdate,
 )
+from app.services.audit_logs import (
+    archive_audit_logs_to_gcs,
+    export_audit_logs_csv_bytes,
+    list_audit_batches,
+    list_audit_logs,
+    record_security_event,
+    verify_audit_batch_integrity,
+)
 from app.services.audit_report import render_evidence_report_pdf
 from app.services.auth import AuthenticatedActor, get_current_user, hash_secret
 from app.services.email import get_email_provider
@@ -42,7 +50,7 @@ from app.services.rbac import (
 )
 from app.services.retention import get_expiring_documents_for_tenant, run_retention_purge
 from app.services.retention_catalog import RETENTION_CATEGORIES, RETENTION_CATEGORY_MAP
-from app.services.storage import get_storage_provider
+from app.services.storage import get_audit_storage_provider, get_storage_provider
 from app.services.user_bulk_import import build_users_csv_template, process_users_csv_import
 from app.services.user_erasure import (
     assess_user_erasure_risk,
@@ -1182,6 +1190,18 @@ async def create_tenant_user(
             (actor.tenant_id, email, full_name, role, inviter_uuid),
         )
         new_row = await cur_ins.fetchone()
+        await record_security_event(
+            conn,
+            action="USER_INTERNAL_CREATED",
+            scope="TENANT",
+            tenant_id=actor.tenant_id,
+            actor_user_id=actor.user_id,
+            actor_email=actor.email,
+            actor_role=actor.role,
+            target_type="user",
+            target_id=new_row[0],
+            metadata={"email": email, "role": role},
+        )
         await conn.commit()
         return {
             "user_id": new_row[0],
@@ -1227,6 +1247,18 @@ async def update_tenant_user_role(
         row = await cur.fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Usuario no encontrado en esta organización.")
+        await record_security_event(
+            conn,
+            action="USER_ROLE_UPDATED",
+            scope="TENANT",
+            tenant_id=actor.tenant_id,
+            actor_user_id=actor.user_id,
+            actor_email=actor.email,
+            actor_role=actor.role,
+            target_type="user",
+            target_id=row[0],
+            metadata={"email": row[1], "new_role": row[3]},
+        )
         await conn.commit()
 
     return {
@@ -1508,3 +1540,142 @@ async def erase_tenant_user_lfpdppp(
         await conn.execute("UPDATE trash_challenges SET used_at = NOW() WHERE id = %s::uuid", (ch_row[0],))
         await conn.commit()
         return res
+
+
+def _require_audit_viewer(actor: AuthenticatedActor) -> None:
+    require_role(
+        actor.is_superadmin
+        or normalize_role(actor.role) in ("OWNER", "ADMIN", "AUDITOR_VIEWER", "SUPERADMIN"),
+        "consultar o exportar la bitácora de auditoría de la empresa",
+    )
+
+
+@router.get("/audit-logs")
+async def get_tenant_audit_logs(
+    action: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> list[dict]:
+    """Consulta los eventos críticos de seguridad recientes del tenant (capa caliente)."""
+    _require_audit_viewer(actor)
+    pool = get_db_pool()
+    if pool is None:
+        return []
+    async with pool.connection() as conn:
+        return await list_audit_logs(
+            conn,
+            tenant_id=actor.tenant_id,
+            scope="TENANT",
+            action_filter=action,
+            limit=limit,
+        )
+
+
+@router.get("/audit-logs/export.csv")
+async def export_tenant_audit_logs_csv(
+    action: str | None = Query(default=None),
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> Response:
+    """Exporta los eventos recientes del tenant a CSV UTF-8 BOM."""
+    _require_audit_viewer(actor)
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+    async with pool.connection() as conn:
+        events = await list_audit_logs(
+            conn,
+            tenant_id=actor.tenant_id,
+            scope="TENANT",
+            action_filter=action,
+            limit=500,
+        )
+    csv_bytes = export_audit_logs_csv_bytes(events)
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="fidesign_bitacora_auditoria.csv"'},
+    )
+
+
+@router.get("/audit-batches")
+async def get_tenant_audit_batches(
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> list[dict]:
+    """Lista los lotes inmutables .jsonl.gz del tenant archivados en GCS."""
+    _require_audit_viewer(actor)
+    pool = get_db_pool()
+    if pool is None:
+        return []
+    async with pool.connection() as conn:
+        return await list_audit_batches(conn, tenant_id=actor.tenant_id, scope="TENANT")
+
+
+@router.get("/audit-batches/{batch_id}/download")
+async def download_tenant_audit_batch(
+    batch_id: UUID,
+    actor: AuthenticatedActor = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    """Descarga el lote crudo .jsonl.gz del tenant desde GCS para auditoría independiente."""
+    _require_audit_viewer(actor)
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT gcs_object_key, batch_date::text
+            FROM audit_log_batches
+            WHERE id = %s::uuid AND tenant_id = %s::uuid
+            LIMIT 1
+            """,
+            (str(batch_id), actor.tenant_id),
+        )
+        row = await cur.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Lote de auditoría no encontrado.")
+    gz_bytes = await get_audit_storage_provider(settings).read_pdf(row[0])
+    if gz_bytes is None:
+        raise HTTPException(status_code=404, detail="Archivo no encontrado en GCS.")
+    return Response(
+        content=gz_bytes,
+        media_type="application/gzip",
+        headers={"Content-Disposition": f'attachment; filename="audit_{row[1]}_{str(batch_id)[:8]}.jsonl.gz"'},
+    )
+
+
+@router.post("/audit-batches/{batch_id}/verify")
+async def verify_tenant_audit_batch(
+    batch_id: UUID,
+    actor: AuthenticatedActor = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """Verifica criptográficamente el SHA-256 y la cadena de hashes de un lote en GCS."""
+    _require_audit_viewer(actor)
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+    async with pool.connection() as conn:
+        res = await verify_audit_batch_integrity(
+            conn,
+            settings,
+            batch_id=str(batch_id),
+            tenant_id=actor.tenant_id,
+        )
+    if not res.get("found"):
+        raise HTTPException(status_code=404, detail="Lote de auditoría no encontrado.")
+    return res
+
+
+@router.post("/audit-batches/archive-now")
+async def archive_tenant_audit_now(
+    actor: AuthenticatedActor = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """Archiva manualmente los eventos actuales del tenant hacia GCS (.jsonl.gz)."""
+    _require_tenant_admin(actor)
+    return await archive_audit_logs_to_gcs(
+        settings=settings,
+        tenant_id=actor.tenant_id,
+        force_all=True,
+    )

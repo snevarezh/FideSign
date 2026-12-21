@@ -12,6 +12,7 @@ from fastapi import Cookie, Depends, Header, HTTPException, status
 
 from app.core.config import Settings, get_settings
 from app.db.database import get_db_pool
+from app.services.audit_logs import record_security_event
 
 SESSION_COOKIE_NAME = "fidesign_session"
 
@@ -163,6 +164,18 @@ async def upsert_user_and_tenant(
                 """,
                 (full_name, effective_role, row[0]),
             )
+            await record_security_event(
+                conn,
+                action="USER_LOGIN",
+                scope="TENANT",
+                tenant_id=row[1],
+                actor_user_id=row[0],
+                actor_email=row[2],
+                actor_role=effective_role,
+                target_type="user",
+                target_id=row[0],
+                metadata={"auth_provider": auth_provider},
+            )
             await conn.commit()
             return AuthenticatedActor(
                 user_id=row[0],
@@ -198,6 +211,18 @@ async def upsert_user_and_tenant(
             (tenant_id, norm_email, full_name, initial_role, auth_provider),
         )
         u_row = await cur_u.fetchone()
+        await record_security_event(
+            conn,
+            action="USER_REGISTERED_AND_LOGIN",
+            scope="TENANT",
+            tenant_id=tenant_id,
+            actor_user_id=u_row[0],
+            actor_email=norm_email,
+            actor_role=u_row[1],
+            target_type="user",
+            target_id=u_row[0],
+            metadata={"auth_provider": auth_provider, "plan": initial_plan},
+        )
         await conn.commit()
 
         return AuthenticatedActor(

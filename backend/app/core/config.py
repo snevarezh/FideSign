@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     local_storage_dir: str = "./storage"
     gcs_bucket_name: str | None = None
     kyc_gcs_bucket_name: str | None = None
+    audit_gcs_bucket_name: str | None = None
 
     # Autenticación IAM (JWT, Magic Link, Google OAuth)
     jwt_secret_key: str = "dev-insecure-change-me-in-prod"

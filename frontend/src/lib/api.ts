@@ -2359,3 +2359,104 @@ export async function getTenantOrganizationSummary(): Promise<OrganizationSummar
   if (!response.ok) return null;
   return response.json() as Promise<OrganizationSummaryResponse>;
 }
+
+export interface SecurityAuditLogItem {
+  id: string;
+  scope: string;
+  tenant_id?: string | null;
+  actor_email?: string | null;
+  actor_role?: string | null;
+  action: string;
+  target_type?: string | null;
+  target_id?: string | null;
+  ip_address?: string | null;
+  metadata: Record<string, unknown>;
+  prev_event_hash: string;
+  event_hash: string;
+  occurred_at: string;
+}
+
+export interface AuditBatchItem {
+  id: string;
+  scope: string;
+  tenant_id?: string | null;
+  batch_date: string;
+  gcs_object_key: string;
+  event_count: number;
+  compressed_bytes: number;
+  first_event_hash: string;
+  last_event_hash: string;
+  batch_sha256: string;
+  first_event_at?: string | null;
+  last_event_at?: string | null;
+}
+
+export interface AuditBatchVerifyResult {
+  found: boolean;
+  verified: boolean;
+  batch_sha256_match?: boolean;
+  chain_valid?: boolean;
+  events_checked?: number;
+  expected_events?: number;
+  gcs_object_key?: string;
+  error?: string;
+}
+
+export async function listAuditLogs(adminScope = false, action = ""): Promise<SecurityAuditLogItem[]> {
+  const prefix = adminScope ? "/v1/admin" : "/v1/tenant";
+  const qs = action ? `?action=${encodeURIComponent(action)}` : "";
+  const response = await fetch(`${API_BASE_URL}${prefix}/audit-logs${qs}`, {
+    credentials: "include",
+    cache: "no-store",
+  });
+  if (!response.ok) return [];
+  return response.json() as Promise<SecurityAuditLogItem[]>;
+}
+
+export async function listAuditBatches(adminScope = false): Promise<AuditBatchItem[]> {
+  const prefix = adminScope ? "/v1/admin" : "/v1/tenant";
+  const response = await fetch(`${API_BASE_URL}${prefix}/audit-batches`, {
+    credentials: "include",
+    cache: "no-store",
+  });
+  if (!response.ok) return [];
+  return response.json() as Promise<AuditBatchItem[]>;
+}
+
+export async function verifyAuditBatch(
+  batchId: string,
+  adminScope = false
+): Promise<AuditBatchVerifyResult> {
+  const prefix = adminScope ? "/v1/admin" : "/v1/tenant";
+  const response = await fetch(
+    `${API_BASE_URL}${prefix}/audit-batches/${encodeURIComponent(batchId)}/verify`,
+    { method: "POST", credentials: "include" }
+  );
+  if (!response.ok) {
+    throw new Error("No se pudo verificar la integridad del lote.");
+  }
+  return response.json() as Promise<AuditBatchVerifyResult>;
+}
+
+export async function archiveAuditNow(
+  adminScope = false
+): Promise<{ batches_created: number; events_archived: number }> {
+  const prefix = adminScope ? "/v1/admin" : "/v1/tenant";
+  const response = await fetch(`${API_BASE_URL}${prefix}/audit-batches/archive-now`, {
+    method: "POST",
+    credentials: "include",
+  });
+  if (!response.ok) {
+    throw new Error("No se pudo archivar la bitácora hacia GCS.");
+  }
+  return response.json();
+}
+
+export function getTenantAuditCsvExportUrl(action = ""): string {
+  const qs = action ? `?action=${encodeURIComponent(action)}` : "";
+  return `${API_BASE_URL}/v1/tenant/audit-logs/export.csv${qs}`;
+}
+
+export function getTenantAuditBatchDownloadUrl(batchId: string): string {
+  return `${API_BASE_URL}/v1/tenant/audit-batches/${encodeURIComponent(batchId)}/download`;
+}

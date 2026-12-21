@@ -19,6 +19,7 @@ from app.api.routes.approvals import router as approvals_router
 from app.api.routes.workflows import router as workflows_router
 from app.core.config import get_settings
 from app.db.database import close_db_pool, init_db_pool
+from app.services.audit_logs import archive_audit_logs_to_gcs
 from app.services.retention import run_retention_purge
 
 if sys.platform == "win32":
@@ -29,6 +30,10 @@ async def _retention_worker(settings) -> None:
     while True:
         try:
             await run_retention_purge(settings=settings)
+        except Exception:
+            pass
+        try:
+            await archive_audit_logs_to_gcs(settings=settings, older_than_days=30)
         except Exception:
             pass
         await asyncio.sleep(21600)  # cada 6 horas

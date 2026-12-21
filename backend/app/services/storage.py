@@ -133,3 +133,12 @@ def get_kyc_storage_provider(settings: Settings) -> StorageProvider:
         if target_bucket:
             return GcsStorageProvider(target_bucket)
     return LocalStorageProvider(f"{settings.local_storage_dir.rstrip('/')}/kyc")
+
+
+def get_audit_storage_provider(settings: Settings) -> StorageProvider:
+    """Proveedor dedicado para bitácoras de auditoría comprimidas (.jsonl.gz)."""
+    if settings.storage_provider == "gcs":
+        target_bucket = settings.audit_gcs_bucket_name or settings.gcs_bucket_name
+        if target_bucket:
+            return GcsStorageProvider(target_bucket)
+    return LocalStorageProvider(f"{settings.local_storage_dir.rstrip('/')}/audit")

@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import { AuditLogViewer } from "@/components/AuditLogViewer";
 import { OrganizationSummaryCard } from "@/components/OrganizationSummaryCard";
 import { SiteHeader } from "@/components/SiteHeader";
 import { UserErasureModal } from "@/components/UserErasureModal";
@@ -781,6 +782,12 @@ export default function AdminPage() {
                 </div>
               )}
             </section>
+
+            {/* Bitácora Global de Auditoría Inmutable */}
+            <AuditLogViewer
+              adminScope={true}
+              title="Bitácora Global de Auditoría Inmutable (Plataforma + Tenants → GCS WORM)"
+            />
           </>
         )}
       </main>

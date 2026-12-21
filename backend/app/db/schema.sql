@@ -594,3 +594,44 @@ ALTER TABLE tenant_external_contacts ADD COLUMN IF NOT EXISTS updated_at TIMESTA
 
 ALTER TABLE workflow_signers ADD COLUMN IF NOT EXISTS signature_image_key TEXT;
 ALTER TABLE workflow_signers ADD COLUMN IF NOT EXISTS signature_image_sha256 VARCHAR(64);
+
+-- Bitácora híbrida de auditoría de seguridad (Hot 30d en Postgres -> Cold WORM .jsonl.gz en GCS)
+CREATE TABLE IF NOT EXISTS security_audit_logs (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    scope VARCHAR(16) NOT NULL DEFAULT 'TENANT', -- 'TENANT' | 'PLATFORM'
+    tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+    actor_user_id UUID,
+    actor_email TEXT,
+    actor_role VARCHAR(32),
+    action VARCHAR(80) NOT NULL,
+    target_type VARCHAR(48),
+    target_id TEXT,
+    ip_address VARCHAR(64),
+    user_agent TEXT,
+    metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    prev_event_hash VARCHAR(64) NOT NULL,
+    event_hash VARCHAR(64) NOT NULL,
+    occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_sec_audit_tenant_time
+    ON security_audit_logs(tenant_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sec_audit_scope_time
+    ON security_audit_logs(scope, occurred_at DESC);
+
+CREATE TABLE IF NOT EXISTS audit_log_batches (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    scope VARCHAR(16) NOT NULL DEFAULT 'TENANT',
+    tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+    batch_date DATE NOT NULL,
+    gcs_object_key TEXT NOT NULL UNIQUE,
+    event_count INTEGER NOT NULL DEFAULT 0,
+    compressed_bytes BIGINT NOT NULL DEFAULT 0,
+    first_event_hash VARCHAR(64) NOT NULL,
+    last_event_hash VARCHAR(64) NOT NULL,
+    batch_sha256 VARCHAR(64) NOT NULL,
+    first_event_at TIMESTAMPTZ NOT NULL,
+    last_event_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_audit_batches_tenant_date
+    ON audit_log_batches(tenant_id, batch_date DESC);
