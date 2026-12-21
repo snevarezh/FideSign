@@ -33,6 +33,7 @@ export default function PublicSignPage() {
 
   // Simple signature state
   const [otpSent, setOtpSent] = useState(false);
+  const [otpSecondsLeft, setOtpSecondsLeft] = useState<number | null>(null);
   const [devOtp, setDevOtp] = useState<string | null>(null);
   const [otpCode, setOtpCode] = useState("");
   const [signerPhoneInput, setSignerPhoneInput] = useState("");
@@ -92,6 +93,14 @@ export default function PublicSignPage() {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (otpSecondsLeft === null || otpSecondsLeft <= 0) return;
+    const timer = window.setInterval(() => {
+      setOtpSecondsLeft((prev) => (prev !== null && prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [otpSecondsLeft]);
 
   useEffect(() => {
     checkBackendHealth().then(setHealth).catch(() => null);
@@ -197,6 +206,7 @@ export default function PublicSignPage() {
     try {
       const res = await requestSignOtp(rawToken, needsPhone ? signerPhoneInput : undefined);
       setOtpSent(true);
+      setOtpSecondsLeft(res.expires_in_seconds ?? 600);
       if (res.dev_otp) setDevOtp(res.dev_otp);
       if (needsPhone) await loadContext();
     } catch (err) {
@@ -654,6 +664,31 @@ export default function PublicSignPage() {
                           ? `Enviar código por SMS (${ctx.signer_phone_masked || "celular"})`
                           : `Enviar código a mi correo (${ctx.signer_email})`}
                       </button>
+                      {otpSecondsLeft !== null ? (
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span
+                            className={`font-semibold ${
+                              otpSecondsLeft === 0
+                                ? "text-[#DC2626]"
+                                : otpSecondsLeft <= 120
+                                ? "text-[#D97706]"
+                                : "text-[#059669]"
+                            }`}
+                          >
+                            {otpSecondsLeft === 0
+                              ? "Código expirado — solicita uno nuevo"
+                              : "Código enviado y vigente"}
+                          </span>
+                          <span className="font-mono font-bold text-[#0F172A]">
+                            {String(Math.floor(otpSecondsLeft / 60)).padStart(2, "0")}:
+                            {String(otpSecondsLeft % 60).padStart(2, "0")}
+                          </span>
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-[#64748B]">
+                          El código tiene una vigencia de 10 minutos a partir de su envío.
+                        </p>
+                      )}
                       {devOtp && (
                         <span className="block font-mono text-xs text-[#059669]">OTP Dev: {devOtp}</span>
                       )}

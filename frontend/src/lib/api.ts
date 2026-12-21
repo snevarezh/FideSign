@@ -1200,7 +1200,7 @@ export function getSignPdfUrl(rawToken: string): string {
 export async function requestSignOtp(
   rawToken: string,
   signerPhone?: string
-): Promise<{ status: string; message: string; dev_otp?: string }> {
+): Promise<{ status: string; message: string; dev_otp?: string; expires_in_seconds?: number }> {
   const response = await fetch(`${API_BASE_URL}/v1/sign/${encodeURIComponent(rawToken)}/otp`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -1210,7 +1210,7 @@ export async function requestSignOtp(
     const err = (await response.json().catch(() => null)) as { detail?: string } | null;
     throw new Error(err?.detail || "No se pudo enviar el código OTP.");
   }
-  return response.json() as Promise<{ status: string; message: string; dev_otp?: string }>;
+  return response.json() as Promise<{ status: string; message: string; dev_otp?: string; expires_in_seconds?: number }>;
 }
 
 export interface SimpleKycPayload {

@@ -1103,6 +1103,8 @@ async def request_simple_signature_otp(
         resp = {
             "status": "sent",
             "message": f"Código OTP enviado por {otp_channel} al número {mask_phone(phone)}.",
+            "expires_in_seconds": 600,
+            "otp_expires_at": otp_exp.isoformat(),
         }
         if settings.app_env == "development" and not settings.aws_sms_enabled:
             resp["dev_otp"] = otp_code
@@ -1119,7 +1121,12 @@ async def request_simple_signature_otp(
             f"<p>Expira en 10 minutos.</p>"
         ),
     )
-    resp = {"status": "sent", "message": f"Código OTP enviado a {ctx['signer_email']}."}
+    resp = {
+        "status": "sent",
+        "message": f"Código OTP enviado a {ctx['signer_email']}.",
+        "expires_in_seconds": 600,
+        "otp_expires_at": otp_exp.isoformat(),
+    }
     if settings.app_env == "development" and email_provider.provider_name == "console":
         resp["dev_otp"] = otp_code
     return resp
