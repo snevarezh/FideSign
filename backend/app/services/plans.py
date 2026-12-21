@@ -22,6 +22,14 @@ class PlanDefinition:
     overage_price_mxn: float
     overage_approval_price_mxn: float
     features: dict[str, bool]
+    included_storage_mb: int = 100
+
+
+STORAGE_EXPANSION_BLOCKS: list[dict[str, object]] = [
+    {"code": "BLOCK_10GB", "gb": 10, "price_mxn_month": 59.0, "label": "+10 GB ($59 MXN/mes)"},
+    {"code": "BLOCK_50GB", "gb": 50, "price_mxn_month": 249.0, "label": "+50 GB ($249 MXN/mes)"},
+    {"code": "BLOCK_100GB", "gb": 100, "price_mxn_month": 449.0, "label": "+100 GB ($449 MXN/mes)"},
+]
 
 
 PLAN_CATALOG: dict[str, PlanDefinition] = {
@@ -34,6 +42,7 @@ PLAN_CATALOG: dict[str, PlanDefinition] = {
         max_internal_approvals_per_month=50,
         overage_price_mxn=35.0,
         overage_approval_price_mxn=1.50,
+        included_storage_mb=100,
         features={
             "api_keys": False,
             "custom_retention": False,
@@ -53,6 +62,7 @@ PLAN_CATALOG: dict[str, PlanDefinition] = {
         max_internal_approvals_per_month=1500,
         overage_price_mxn=18.0,
         overage_approval_price_mxn=0.50,
+        included_storage_mb=5120,
         features={
             "api_keys": True,
             "custom_retention": True,
@@ -72,6 +82,7 @@ PLAN_CATALOG: dict[str, PlanDefinition] = {
         max_internal_approvals_per_month=-1,
         overage_price_mxn=10.0,
         overage_approval_price_mxn=0.0,
+        included_storage_mb=51200,
         features={
             "api_keys": True,
             "custom_retention": True,
@@ -97,6 +108,7 @@ def get_plan_definition(plan_code: str, is_superadmin: bool = False) -> PlanDefi
             max_internal_approvals_per_month=-1,
             overage_price_mxn=0.0,
             overage_approval_price_mxn=0.0,
+            included_storage_mb=-1,
             features={k: True for k in PLAN_CATALOG["enterprise"].features},
         )
     return PLAN_CATALOG.get((plan_code or "free").lower(), PLAN_CATALOG["free"])
@@ -479,3 +491,52 @@ def require_feature(plan_code: str, role: str, feature_key: str, label: str) -> 
                 "Actualiza a un plan Pro o Enterprise."
             ),
         )
+
+
+async def get_tenant_storage_usage(
+    conn,
+    *,
+    tenant_id: str,
+    plan_code: str,
+    is_superadmin: bool,
+    extra_storage_gb: int = 0,
+) -> dict[str, object]:
+    """Calcula el almacenamiento usado (Vault + Documentos) y la cuota total (incluida + expansión)."""
+    plan = get_plan_definition(plan_code, is_superadmin=is_superadmin)
+    cur_v = await conn.execute(
+        "SELECT COALESCE(SUM(size_bytes), 0) FROM vault_files WHERE tenant_id = %s::uuid AND status != 'PURGED'",
+        (tenant_id,),
+    )
+    vault_bytes = int((await cur_v.fetchone())[0] or 0)
+
+    cur_d = await conn.execute(
+        "SELECT COALESCE(SUM(size_bytes), 0), COUNT(*) FILTER (WHERE storage_path IS NOT NULL AND purged_at IS NULL) FROM documents WHERE tenant_id = %s::uuid",
+        (tenant_id,),
+    )
+    d_row = await cur_d.fetchone()
+    doc_bytes = int(d_row[0] or 0)
+    active_docs = int(d_row[1] or 0)
+    # Si size_bytes aún es 0 en documentos históricos, estimamos ~500 KB por PDF activo para transparencia
+    if doc_bytes == 0 and active_docs > 0:
+        doc_bytes = active_docs * 512 * 1024
+
+    used_bytes = vault_bytes + doc_bytes
+    used_mb = round(used_bytes / (1024 * 1024), 2)
+
+    if plan.included_storage_mb < 0:
+        quota_mb = -1
+        usage_pct = 0.0
+    else:
+        quota_mb = plan.included_storage_mb + max(0, extra_storage_gb) * 1024
+        usage_pct = round(min(100.0, (used_mb / max(1, quota_mb)) * 100.0), 1)
+
+    return {
+        "used_bytes": used_bytes,
+        "used_mb": used_mb,
+        "included_mb": plan.included_storage_mb,
+        "extra_storage_gb": max(0, extra_storage_gb),
+        "quota_mb": quota_mb,
+        "usage_pct": usage_pct,
+        "gcs_prefix": f"tenants/{tenant_id}/",
+        "expansion_blocks": STORAGE_EXPANSION_BLOCKS,
+    }

@@ -540,6 +540,11 @@ ALTER TABLE workflow_signers ADD COLUMN IF NOT EXISTS invite_to_register BOOLEAN
 ALTER TABLE users ADD COLUMN IF NOT EXISTS lfpdppp_blocked_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS erased_at TIMESTAMPTZ;
 
+-- Modo de eliminación (AUTO vs MANUAL_ALERTS) y cuota de almacenamiento GCS por tenant
+ALTER TABLE tenants ADD COLUMN IF NOT EXISTS deletion_mode VARCHAR(24) NOT NULL DEFAULT 'AUTO';
+ALTER TABLE tenants ADD COLUMN IF NOT EXISTS extra_storage_gb INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS size_bytes BIGINT NOT NULL DEFAULT 0;
+
 -- Solicitudes y emisión de Dictámenes Técnicos Criptográficos Formales (Nivel 2)
 CREATE TABLE IF NOT EXISTS technical_opinions (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

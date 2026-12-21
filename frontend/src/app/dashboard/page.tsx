@@ -14,7 +14,9 @@ import {
   emptyDocumentsTrash,
   getCurrentSession,
   getRetentionPolicies,
+  getTenantRetentionAlerts,
   getTenantSettings,
+  getTenantStorage,
   listApiKeys,
   listDeletionCertificates,
   listMyPendingSignatures,
@@ -26,9 +28,11 @@ import {
   requestTrashChallenge,
   resetRetentionPolicies,
   restoreTenantDocument,
+  RetentionAlertItem,
   RetentionPolicyItem,
   revokeApiKey,
   TenantDocumentItem,
+  TenantStorageInfo,
   TenantUserListItem,
   TrashChallengeResponse,
   trashTenantDocument,
@@ -64,7 +68,10 @@ export default function DashboardPage() {
   const [tenantName, setTenantName] = useState("");
   const [retentionValue, setRetentionValue] = useState<string>("90");
   const [custodyMode, setCustodyMode] = useState<"FIDESIGN_GCS" | "CLIENT_OWN_REPO">("FIDESIGN_GCS");
+  const [deletionMode, setDeletionMode] = useState<"AUTO" | "MANUAL_ALERTS">("AUTO");
   const [kycRetentionDays, setKycRetentionDays] = useState<number>(90);
+  const [storageInfo, setStorageInfo] = useState<TenantStorageInfo | null>(null);
+  const [retentionAlerts, setRetentionAlerts] = useState<RetentionAlertItem[]>([]);
   const [savingSettings, setSavingSettings] = useState(false);
   const [purging, setPurging] = useState(false);
   const [settingsSavedMsg, setSettingsSavedMsg] = useState<string | null>(null);
@@ -89,7 +96,7 @@ export default function DashboardPage() {
         : String(me.retention_days)
     );
 
-    const [docList, trashList, keyList, tSettings, policyList, certList, inboxList, tUsers] = await Promise.all([
+    const [docList, trashList, keyList, tSettings, policyList, certList, inboxList, tUsers, stInfo, rAlerts] = await Promise.all([
       listTenantDocuments(false),
       listTenantDocuments(true).catch(() => []),
       listApiKeys(),
@@ -98,6 +105,8 @@ export default function DashboardPage() {
       listDeletionCertificates().catch(() => []),
       listMyPendingSignatures().catch(() => []),
       listTenantUsers().catch(() => []),
+      getTenantStorage().catch(() => null),
+      getTenantRetentionAlerts().catch(() => []),
     ]);
     setDocs(docList);
     setTrashedDocs(trashList);
@@ -106,8 +115,11 @@ export default function DashboardPage() {
     setDeletionCerts(certList);
     setPendingInbox(inboxList);
     setTenantUsers(tUsers);
+    setStorageInfo(stInfo);
+    setRetentionAlerts(rAlerts);
     if (tSettings) {
       setCustodyMode(tSettings.storage_custody_mode);
+      setDeletionMode(tSettings.deletion_mode || "AUTO");
       setKycRetentionDays(tSettings.kyc_retention_days);
       setRetentionValue(
         tSettings.retention_days === null || tSettings.retention_days === undefined
@@ -141,6 +153,7 @@ export default function DashboardPage() {
         retentionDays,
         storageCustodyMode: custodyMode,
         kycRetentionDays: custodyMode === "CLIENT_OWN_REPO" ? 0 : kycRetentionDays,
+        deletionMode,
       });
       setSettingsSavedMsg("Configuración de custodia y retención guardada.");
     } catch (err: unknown) {
@@ -577,38 +590,60 @@ export default function DashboardPage() {
               En modo <strong>Repositorio del Cliente</strong>, FideSign purga los binarios automáticamente tras su entrega (0 días) y delega la custodia legal y LFPDPPP al cliente, conservando solo hashes SHA-256.
             </div>
           ) : (
-            <div className="grid gap-3 sm:grid-cols-2">
-              <label className="block space-y-1">
-                <span className="text-xs font-medium text-slate-700">
-                  Retención de PDFs binarios
-                </span>
-                <select
-                  value={retentionValue}
-                  onChange={(e) => setRetentionValue(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
-                >
-                  <option value="0">Efímero (0 días — solo hashes)</option>
-                  <option value="30">30 días (descarga oportuna requerida)</option>
-                  <option value="90">90 días (recomendado)</option>
-                  <option value="365">365 días (1 año)</option>
-                  <option value="1825">5 años (prescripción ampliada)</option>
-                  <option value="null">Indefinida</option>
-                </select>
-              </label>
+            <div className="space-y-3">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-slate-700">
+                    Retención de PDFs binarios
+                  </span>
+                  <select
+                    value={retentionValue}
+                    onChange={(e) => setRetentionValue(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                  >
+                    <option value="0">Efímero (0 días — solo hashes)</option>
+                    <option value="30">30 días (descarga oportuna requerida)</option>
+                    <option value="90">90 días (recomendado)</option>
+                    <option value="365">365 días (1 año)</option>
+                    <option value="1825">5 años (prescripción ampliada)</option>
+                    <option value="null">Indefinida</option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-slate-700">
+                    Retención de evidencia KYC (INE/Selfie)
+                  </span>
+                  <select
+                    value={String(kycRetentionDays)}
+                    onChange={(e) => setKycRetentionDays(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                  >
+                    <option value="0">0 días (solo hash en bitácora)</option>
+                    <option value="30">30 días</option>
+                    <option value="90">90 días (recomendado LFPDPPP)</option>
+                    <option value="365">365 días</option>
+                  </select>
+                </label>
+              </div>
 
               <label className="block space-y-1">
                 <span className="text-xs font-medium text-slate-700">
-                  Retención de evidencia KYC (INE/Selfie)
+                  Modo de eliminación al vencer política
                 </span>
                 <select
-                  value={String(kycRetentionDays)}
-                  onChange={(e) => setKycRetentionDays(Number(e.target.value))}
+                  value={deletionMode}
+                  onChange={(e) =>
+                    setDeletionMode(e.target.value as "AUTO" | "MANUAL_ALERTS")
+                  }
                   className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
                 >
-                  <option value="0">0 días (solo hash en bitácora)</option>
-                  <option value="30">30 días</option>
-                  <option value="90">90 días (recomendado LFPDPPP)</option>
-                  <option value="365">365 días</option>
+                  <option value="AUTO">
+                    Borrado automático (mueve a Papelera o purga según categoría)
+                  </option>
+                  <option value="MANUAL_ALERTS">
+                    Eliminación manual con notificaciones (no borra solo; te alerta al vencer)
+                  </option>
                 </select>
               </label>
             </div>
@@ -709,6 +744,120 @@ export default function DashboardPage() {
           </div>
         </section>
       </div>
+
+      {/* Almacenamiento Aislado en GCS y Cuotas */}
+      {storageInfo && (
+        <section className="space-y-4 rounded-[12px] border border-[#CBD5E1] bg-white p-6 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-base font-bold text-[#0F172A]">
+                Almacenamiento Aislado bajo Custodia (GCS)
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-600">
+                Carpeta aislada:{" "}
+                <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-[#0F172A]">
+                  {storageInfo.gcs_prefix}
+                </code>
+                {custodyMode === "CLIENT_OWN_REPO" && (
+                  <span className="ml-2 text-[#0284C7]">
+                    · En modo Repositorio Propio no se cobra almacenamiento adicional, pero conservas tu cuota disponible.
+                  </span>
+                )}
+              </p>
+            </div>
+            <div className="text-right font-mono text-xs font-bold text-[#0F172A]">
+              {storageInfo.used_mb} MB /{" "}
+              {storageInfo.quota_mb < 0
+                ? "Ilimitado"
+                : storageInfo.quota_mb >= 1024
+                ? `${(storageInfo.quota_mb / 1024).toFixed(1)} GB`
+                : `${storageInfo.quota_mb} MB`}
+            </div>
+          </div>
+
+          {storageInfo.quota_mb > 0 && (
+            <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
+              <div
+                style={{ width: `${Math.min(100, storageInfo.usage_pct)}%` }}
+                className={`h-full transition-all ${
+                  storageInfo.usage_pct >= 90
+                    ? "bg-[#DC2626]"
+                    : storageInfo.usage_pct >= 70
+                    ? "bg-[#D97706]"
+                    : "bg-[#0284C7]"
+                }`}
+              />
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
+            <span className="font-semibold text-[#0F172A]">
+              Bloques de expansión (custodia cifrada + respaldo):
+            </span>
+            {storageInfo.expansion_blocks.map((b) => (
+              <span
+                key={b.code}
+                className="rounded-full border border-[#CBD5E1] bg-[#F8FAFC] px-2.5 py-1 font-medium text-[#334155]"
+              >
+                {b.label}
+              </span>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Alertas de Vigencia y Retención (Modo Manual o Próximos a Vencer) */}
+      {retentionAlerts.length > 0 && (
+        <section className="space-y-3 rounded-[12px] border border-amber-300 bg-amber-50/60 p-6 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-display text-base font-bold text-amber-950">
+              Documentos fuera de vigencia o próximos a vencer ({retentionAlerts.length})
+            </h2>
+            <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-semibold text-amber-900">
+              {deletionMode === "MANUAL_ALERTS"
+                ? "Modo Manual activo: tú decides cuándo enviar a Papelera"
+                : "Revisión preventiva (≤ 30 días)"}
+            </span>
+          </div>
+          <div className="divide-y divide-amber-200 rounded-[10px] border border-amber-200 bg-white">
+            {retentionAlerts.map((al) => (
+              <div
+                key={al.document_id}
+                className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs"
+              >
+                <div>
+                  <span className="font-semibold text-slate-900">{al.title}</span>{" "}
+                  <span className="font-mono text-[11px] text-slate-500">({al.doc_category})</span>
+                  <div className="text-[11px] text-slate-600">
+                    {al.days_left <= 0
+                      ? `Venció hace ${Math.abs(al.days_left)} día(s)`
+                      : `Vence en ${al.days_left} día(s)`}{" "}
+                    ({new Date(al.due_at).toLocaleDateString("es-MX")})
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Link
+                    href={`/documents/${al.verification_uuid}`}
+                    className="rounded border border-[#CBD5E1] px-2.5 py-1 text-[11px] font-medium text-[#334155] hover:bg-slate-50"
+                  >
+                    Ver detalle
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await trashTenantDocument(al.document_id);
+                      await loadAll();
+                    }}
+                    className="rounded border border-rose-200 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
+                  >
+                    Enviar a papelera
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Módulo: Políticas de Retención Post-Vencimiento por Tipo de Documento */}
       <section className="space-y-4 rounded-[12px] border border-[#CBD5E1] bg-white p-6 shadow-xs">

@@ -455,6 +455,8 @@ export interface TenantSettingsItem {
   retention_days?: number | null;
   storage_custody_mode: "FIDESIGN_GCS" | "CLIENT_OWN_REPO";
   kyc_retention_days: number;
+  deletion_mode?: "AUTO" | "MANUAL_ALERTS";
+  extra_storage_gb?: number;
 }
 
 export async function getTenantSettings(): Promise<TenantSettingsItem> {
@@ -471,6 +473,7 @@ export async function updateTenantRetention(params: {
   retentionDays: number | null;
   storageCustodyMode?: "FIDESIGN_GCS" | "CLIENT_OWN_REPO";
   kycRetentionDays?: number;
+  deletionMode?: "AUTO" | "MANUAL_ALERTS";
 }): Promise<void> {
   const response = await fetch(`${API_BASE_URL}/v1/tenant/settings`, {
     method: "PATCH",
@@ -482,6 +485,7 @@ export async function updateTenantRetention(params: {
       clear_retention: params.retentionDays === null,
       storage_custody_mode: params.storageCustodyMode,
       kyc_retention_days: params.kycRetentionDays,
+      deletion_mode: params.deletionMode,
     }),
   });
   if (!response.ok) {
@@ -503,6 +507,50 @@ export async function purgeTenantExpiredFiles(): Promise<{
     documents_purged: number;
     workflows_purged: number;
   }>;
+}
+
+export interface TenantStorageInfo {
+  used_bytes: number;
+  used_mb: number;
+  included_mb: number;
+  extra_storage_gb: number;
+  quota_mb: number;
+  usage_pct: number;
+  gcs_prefix: string;
+  expansion_blocks: Array<{
+    code: string;
+    gb: number;
+    price_mxn_month: number;
+    label: string;
+  }>;
+}
+
+export interface RetentionAlertItem {
+  document_id: string;
+  verification_uuid: string;
+  title: string;
+  doc_category: string;
+  due_at: string;
+  days_left: number;
+  status: "EXPIRED" | "EXPIRING_SOON";
+}
+
+export async function getTenantStorage(): Promise<TenantStorageInfo | null> {
+  const response = await fetch(`${API_BASE_URL}/v1/tenant/storage`, {
+    credentials: "include",
+    cache: "no-store",
+  });
+  if (!response.ok) return null;
+  return response.json() as Promise<TenantStorageInfo>;
+}
+
+export async function getTenantRetentionAlerts(): Promise<RetentionAlertItem[]> {
+  const response = await fetch(`${API_BASE_URL}/v1/tenant/retention/alerts`, {
+    credentials: "include",
+    cache: "no-store",
+  });
+  if (!response.ok) return [];
+  return response.json() as Promise<RetentionAlertItem[]>;
 }
 
 export async function listApiKeys(): Promise<ApiKeyListItem[]> {

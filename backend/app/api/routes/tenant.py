@@ -28,8 +28,8 @@ from app.services.deletion_certificate import (
     generate_variable_challenge_word,
     render_deletion_certificate_pdf,
 )
-from app.services.plans import require_feature
-from app.services.retention import run_retention_purge
+from app.services.plans import get_tenant_storage_usage, require_feature
+from app.services.retention import get_expiring_documents_for_tenant, run_retention_purge
 from app.services.retention_catalog import RETENTION_CATEGORIES, RETENTION_CATEGORY_MAP
 from app.services.storage import get_storage_provider
 from app.services.user_erasure import (
@@ -102,7 +102,8 @@ async def get_tenant_settings(
         cur = await conn.execute(
             """
             SELECT id::text, name, rfc, plan, retention_days,
-                   storage_custody_mode, kyc_retention_days
+                   storage_custody_mode, kyc_retention_days,
+                   deletion_mode, extra_storage_gb
             FROM tenants WHERE id = %s
             """,
             (actor.tenant_id,),
@@ -119,6 +120,8 @@ async def get_tenant_settings(
         retention_days=row[4],
         storage_custody_mode=row[5] or "FIDESIGN_GCS",
         kyc_retention_days=int(row[6]) if row[6] is not None else 90,
+        deletion_mode=row[7] or "AUTO",
+        extra_storage_gb=int(row[8]) if row[8] is not None else 0,
     )
 
 
@@ -148,8 +151,15 @@ async def update_tenant_settings(
         "CLIENT_OWN_REPO",
     ):
         raise HTTPException(status_code=400, detail="storage_custody_mode inválido.")
+    if payload.deletion_mode and payload.deletion_mode not in ("AUTO", "MANUAL_ALERTS"):
+        raise HTTPException(status_code=400, detail="deletion_mode debe ser 'AUTO' o 'MANUAL_ALERTS'.")
 
     async with pool.connection() as conn:
+        if payload.deletion_mode:
+            await conn.execute(
+                "UPDATE tenants SET deletion_mode = %s WHERE id = %s",
+                (payload.deletion_mode, actor.tenant_id),
+            )
         if payload.storage_custody_mode:
             await conn.execute(
                 "UPDATE tenants SET storage_custody_mode = %s WHERE id = %s",
@@ -187,7 +197,8 @@ async def update_tenant_settings(
         cur = await conn.execute(
             """
             SELECT id::text, name, rfc, plan, retention_days,
-                   storage_custody_mode, kyc_retention_days
+                   storage_custody_mode, kyc_retention_days,
+                   deletion_mode, extra_storage_gb
             FROM tenants WHERE id = %s
             """,
             (actor.tenant_id,),
@@ -203,7 +214,45 @@ async def update_tenant_settings(
         retention_days=row[4],
         storage_custody_mode=row[5] or "FIDESIGN_GCS",
         kyc_retention_days=int(row[6]) if row[6] is not None else 90,
+        deletion_mode=row[7] or "AUTO",
+        extra_storage_gb=int(row[8]) if row[8] is not None else 0,
     )
+
+
+@router.get("/storage")
+async def get_tenant_storage(
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> dict:
+    """Consulta el consumo de almacenamiento aislado en GCS y cuota disponible del tenant."""
+    pool = get_db_pool()
+    if pool is None:
+        return {}
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT extra_storage_gb FROM tenants WHERE id = %s::uuid",
+            (actor.tenant_id,),
+        )
+        row = await cur.fetchone()
+        extra_gb = int(row[0]) if row and row[0] is not None else 0
+        return await get_tenant_storage_usage(
+            conn,
+            tenant_id=actor.tenant_id,
+            plan_code=actor.plan,
+            is_superadmin=actor.is_superadmin,
+            extra_storage_gb=extra_gb,
+        )
+
+
+@router.get("/retention/alerts")
+async def get_tenant_retention_alerts(
+    actor: AuthenticatedActor = Depends(get_current_user),
+) -> list[dict]:
+    """Lista los documentos fuera de vigencia o próximos a vencer retención (<= 30 días)."""
+    pool = get_db_pool()
+    if pool is None:
+        return []
+    async with pool.connection() as conn:
+        return await get_expiring_documents_for_tenant(conn, tenant_id=actor.tenant_id)
 
 
 @router.post("/retention/purge")

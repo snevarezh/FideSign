@@ -77,6 +77,8 @@ class TenantSettingsResponse(BaseModel):
     retention_days: int | None = None
     storage_custody_mode: str = "FIDESIGN_GCS"
     kyc_retention_days: int = 90
+    deletion_mode: str = "AUTO"
+    extra_storage_gb: int = 0
 
 
 class TenantSettingsUpdate(BaseModel):
@@ -87,6 +89,7 @@ class TenantSettingsUpdate(BaseModel):
     clear_retention: bool = False
     storage_custody_mode: str | None = None  # FIDESIGN_GCS | CLIENT_OWN_REPO
     kyc_retention_days: int | None = None
+    deletion_mode: str | None = None  # AUTO | MANUAL_ALERTS
 
 
 class ApiKeyCreateRequest(BaseModel):

@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from app.core.config import Settings, get_settings
 from app.db.database import get_db_pool
 from app.services.deletion_certificate import create_deletion_certificate
+from app.services.notifications import create_in_app_notification
 from app.services.retention_catalog import RETENTION_CATEGORY_MAP
 from app.services.storage import get_storage_provider
 from app.services.vault_storage import purge_vault_object
@@ -64,6 +65,7 @@ async def run_retention_purge(
             policies_by_tenant.setdefault(tid, {})[cat] = (days, action or "MOVE_TO_TRASH")
 
         purged_by_tenant: dict[str, list[dict]] = {}
+        manual_alerts_by_tenant: dict[str, int] = {}
 
         # 1. Evaluar documentos individuales
         cur_docs = await conn.execute(
@@ -71,7 +73,7 @@ async def run_retention_purge(
             SELECT d.id::text, d.tenant_id::text, d.title, d.storage_path, d.doc_category,
                    COALESCE(d.document_expires_at, d.signed_at, d.created_at),
                    t.storage_custody_mode, t.retention_days, d.signed_sha256, d.original_sha256,
-                   d.deleted_at
+                   d.deleted_at, t.deletion_mode
             FROM documents d
             JOIN tenants t ON t.id = d.tenant_id
             WHERE d.storage_path IS NOT NULL
@@ -81,7 +83,7 @@ async def run_retention_purge(
             """,
             params,
         )
-        for doc_id, tid, title, s_key, doc_cat, anchor_dt, custody_mode, t_ret_days, s_sha, o_sha, deleted_at in await cur_docs.fetchall():
+        for doc_id, tid, title, s_key, doc_cat, anchor_dt, custody_mode, t_ret_days, s_sha, o_sha, deleted_at, del_mode in await cur_docs.fetchall():
             is_client_own = custody_mode == "CLIENT_OWN_REPO"
             days, action = _resolve_policy(doc_cat or "operativo_general", policies_by_tenant.get(tid, {}), t_ret_days)
 
@@ -89,6 +91,11 @@ async def run_retention_purge(
                 days is not None and days > 0 and anchor_dt is not None and anchor_dt + timedelta(days=days) <= now
             )
             if not should_expire:
+                continue
+
+            if not is_client_own and (del_mode or "AUTO") == "MANUAL_ALERTS":
+                if deleted_at is None:
+                    manual_alerts_by_tenant[tid] = manual_alerts_by_tenant.get(tid, 0) + 1
                 continue
 
             if not is_client_own and action == "MOVE_TO_TRASH" and deleted_at is None:
@@ -121,7 +128,7 @@ async def run_retention_purge(
             SELECT vf.id::text, vf.tenant_id::text, vf.filename, vf.storage_key, vf.doc_category,
                    COALESCE(vf.document_expires_at, vf.created_at),
                    t.storage_custody_mode, t.retention_days, vf.sha256_hex, vf.size_bytes, vf.status,
-                   vc.bucket_name
+                   vc.bucket_name, t.deletion_mode
             FROM vault_files vf
             JOIN tenants t ON t.id = vf.tenant_id
             LEFT JOIN vault_configs vc ON vc.tenant_id = vf.tenant_id
@@ -132,7 +139,7 @@ async def run_retention_purge(
             """,
             params,
         )
-        for vf_id, tid, fname, s_key, doc_cat, anchor_dt, custody_mode, t_ret_days, sha_hex, sz, st, b_name in await cur_vf.fetchall():
+        for vf_id, tid, fname, s_key, doc_cat, anchor_dt, custody_mode, t_ret_days, sha_hex, sz, st, b_name, del_mode in await cur_vf.fetchall():
             is_client_own = custody_mode == "CLIENT_OWN_REPO"
             days, action = _resolve_policy(doc_cat or "operativo_general", policies_by_tenant.get(tid, {}), t_ret_days)
 
@@ -140,6 +147,11 @@ async def run_retention_purge(
                 days is not None and days > 0 and anchor_dt is not None and anchor_dt + timedelta(days=days) <= now
             )
             if not should_expire:
+                continue
+
+            if not is_client_own and (del_mode or "AUTO") == "MANUAL_ALERTS":
+                if st == "ACTIVE":
+                    manual_alerts_by_tenant[tid] = manual_alerts_by_tenant.get(tid, 0) + 1
                 continue
 
             if not is_client_own and action == "MOVE_TO_TRASH" and st == "ACTIVE":
@@ -248,6 +260,24 @@ async def run_retention_purge(
                 "sha256_hex": s_sha or "N/A",
             })
 
+        # Emitir notificaciones para tenants en modo MANUAL_ALERTS
+        for tid, expired_cnt in manual_alerts_by_tenant.items():
+            if expired_cnt > 0:
+                cur_adm = await conn.execute(
+                    "SELECT id::text FROM users WHERE tenant_id = %s::uuid AND role IN ('OWNER', 'ADMIN', 'SUPERADMIN') AND is_active = TRUE LIMIT 3",
+                    (tid,),
+                )
+                for (adm_id,) in await cur_adm.fetchall():
+                    await create_in_app_notification(
+                        conn,
+                        user_id=adm_id,
+                        tenant_id=tid,
+                        event_type="RETENTION_EXPIRING_ALERT",
+                        title="Documentos fuera de vigencia (Revisión manual)",
+                        body=f"Tienes {expired_cnt} documento(s) que ya cumplieron su plazo de retención y esperan tu decisión manual en Mi Panel.",
+                        link_url="/dashboard",
+                    )
+
         # Emitir Actas de Borrado para cada tenant con purga automática
         for tid, items in purged_by_tenant.items():
             if items:
@@ -272,3 +302,52 @@ async def run_retention_purge(
         "vault_trashed": vault_trashed,
         "vault_purged": vault_purged,
     }
+
+
+async def get_expiring_documents_for_tenant(conn, *, tenant_id: str) -> list[dict]:
+    """Lista documentos que ya vencieron su política de retención o vencerán en <= 30 días."""
+    pol_cur = await conn.execute(
+        "SELECT doc_category, retention_after_expiry_days, auto_action FROM tenant_retention_policies WHERE tenant_id = %s::uuid",
+        (tenant_id,),
+    )
+    pol_map = {r[0]: (r[1], r[2] or "MOVE_TO_TRASH") for r in await pol_cur.fetchall()}
+
+    t_cur = await conn.execute("SELECT retention_days FROM tenants WHERE id = %s::uuid", (tenant_id,))
+    t_row = await t_cur.fetchone()
+    t_fallback = t_row[0] if t_row else 90
+
+    cur_docs = await conn.execute(
+        """
+        SELECT id::text, verification_uuid::text, title, doc_category,
+               COALESCE(document_expires_at, signed_at, created_at) AS anchor_dt
+        FROM documents
+        WHERE tenant_id = %s::uuid
+          AND storage_path IS NOT NULL
+          AND purged_at IS NULL
+          AND deleted_at IS NULL
+        ORDER BY created_at DESC
+        LIMIT 200
+        """,
+        (tenant_id,),
+    )
+    now = datetime.now(timezone.utc)
+    alerts: list[dict] = []
+    for doc_id, ver_uuid, title, doc_cat, anchor_dt in await cur_docs.fetchall():
+        days, _act = _resolve_policy(doc_cat or "operativo_general", pol_map, t_fallback)
+        if days is None or anchor_dt is None:
+            continue
+        due_at = anchor_dt + timedelta(days=days)
+        days_left = (due_at - now).days
+        if days_left <= 30:
+            alerts.append(
+                {
+                    "document_id": doc_id,
+                    "verification_uuid": ver_uuid,
+                    "title": title,
+                    "doc_category": doc_cat or "operativo_general",
+                    "due_at": due_at.isoformat(),
+                    "days_left": days_left,
+                    "status": "EXPIRED" if days_left <= 0 else "EXPIRING_SOON",
+                }
+            )
+    return alerts
