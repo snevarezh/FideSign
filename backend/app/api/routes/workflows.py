@@ -53,7 +53,7 @@ from app.services.simple_signer import (
     stamp_printed_footer_all_pages,
     stamp_simple_signature_incremental,
 )
-from app.services.storage import get_storage_provider
+from app.services.storage import get_kyc_storage_provider, get_storage_provider
 from app.services.vault_storage import (
     encrypt_vault_payload,
     ensure_tenant_gcs_bucket,
@@ -1349,11 +1349,12 @@ async def submit_simple_signature(
             back_key: str | None = None
             selfie_key: str | None = None
             if store_images:
+                kyc_storage = get_kyc_storage_provider(settings)
                 base_kyc = f"tenants/{ctx['tenant_id']}/kyc/{ctx['workflow_id']}/{ctx['signer_id']}"
-                front_key = await storage.save_pdf(f"{base_kyc}/front.jpg", front_bytes)
-                selfie_key = await storage.save_pdf(f"{base_kyc}/selfie.jpg", selfie_bytes)
+                front_key = await kyc_storage.save_pdf(f"{base_kyc}/front.jpg", front_bytes)
+                selfie_key = await kyc_storage.save_pdf(f"{base_kyc}/selfie.jpg", selfie_bytes)
                 if back_bytes:
-                    back_key = await storage.save_pdf(f"{base_kyc}/back.jpg", back_bytes)
+                    back_key = await kyc_storage.save_pdf(f"{base_kyc}/back.jpg", back_bytes)
 
             kyc_record = {
                 "id_type": id_type,
@@ -1431,14 +1432,32 @@ async def submit_simple_signature(
                     datetime.now(timezone.utc) if kyc_record["purged_now"] else None,
                 ),
             )
+        # Guardar trazo autógrafo en Storage (GCS / local) en lugar de PostgreSQL
+        sig_key: str | None = None
+        sig_sha: str | None = None
+        try:
+            raw_sig_b64 = payload.signature_image_b64.split(",")[-1].strip()
+            sig_bytes = base64.b64decode(raw_sig_b64, validate=True)
+            sig_sha = hashlib.sha256(sig_bytes).hexdigest()
+            sig_key = await storage.save_pdf(
+                f"tenants/{ctx['tenant_id']}/signatures/{ctx['workflow_id']}/{ctx['signer_id']}.png",
+                sig_bytes,
+            )
+        except Exception:
+            sig_key = None
+
         await conn.execute(
             """
             UPDATE workflow_signers
-            SET status = 'SIGNED', signer_name = %s, signature_image_b64 = %s, signed_at = NOW(),
+            SET status = 'SIGNED', signer_name = %s,
+                signature_image_b64 = NULL,
+                signature_image_key = %s,
+                signature_image_sha256 = %s,
+                signed_at = NOW(),
                 signer_ip = %s, signer_user_agent = %s
             WHERE id = %s::uuid
             """,
-            (effective_name, payload.signature_image_b64, signer_ip, signer_ua, ctx["signer_id"]),
+            (effective_name, sig_key, sig_sha, signer_ip, signer_ua, ctx["signer_id"]),
         )
         if adjusted_from:
             cur_creator = await conn.execute(

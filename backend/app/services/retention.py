@@ -10,7 +10,7 @@ from app.db.database import get_db_pool
 from app.services.deletion_certificate import create_deletion_certificate
 from app.services.notifications import create_in_app_notification
 from app.services.retention_catalog import RETENTION_CATEGORY_MAP
-from app.services.storage import get_storage_provider
+from app.services.storage import get_kyc_storage_provider, get_storage_provider
 from app.services.vault_storage import purge_vault_object
 
 logger = logging.getLogger("fidesign.retention")
@@ -234,11 +234,12 @@ async def run_retention_purge(
             """,
             params,
         )
+        kyc_storage = get_kyc_storage_provider(settings)
         for k_id, tid, f_key, b_key, s_key, id_tp, s_sha in await cur_kyc.fetchall():
             for obj_key in (f_key, b_key, s_key):
                 if obj_key:
                     try:
-                        await storage.delete_pdf(obj_key)
+                        await kyc_storage.delete_pdf(obj_key)
                     except Exception as exc:
                         logger.warning("No se pudo borrar evidencia KYC %s: %s", obj_key, exc)
             await conn.execute(

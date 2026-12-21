@@ -193,3 +193,7 @@ Implementado en `backend/app/services/rbac.py`, `backend/app/services/user_bulk_
 El pre-registro individual o por CSV únicamente **pre-autoriza** el perfil (`users.identity_verified = FALSE` en internos):
 1. **Acceso a plataforma (usuarios internos):** `identity_verified` cambia a `TRUE` únicamente cuando el titular valida la posesión real del correo mediante **Magic Link** o **Google OAuth** (`backend/app/services/auth.py`).
 2. **Al momento de firmar (internos y externos):** La identidad jurídica se acredita mediante **e.firma SAT** (`.cer`/`.key` con validación de RFC esperado cuando se configura), **OTP en vivo** (Correo/WhatsApp/SMS) o **INE / Licencia + Selfie en vivo** (`SIMPLE_KYC`), además de IP y User-Agent en la bitácora.
+
+### Aislamiento de Evidencia Biométrica (KYC) y Trazos Autógrafos
+- **Bucket dedicado para KYC (`KYC_GCS_BUCKET_NAME`):** Las imágenes de identificación oficial y selfie en vivo se almacenan aisladas de los PDFs en el bucket `fidesign_kyc_vault` (`backend/app/services/storage.py` → `get_kyc_storage_provider`), con acceso público bloqueado (`public_access_prevention=enforced`).
+- **Trazos autógrafos fuera de PostgreSQL:** Los trazos de firma simple se guardan como archivos PNG en Storage (`tenants/{tenant_id}/signatures/...`), conservando en `workflow_signers` únicamente `signature_image_key` y `signature_image_sha256` (`backend/app/api/routes/workflows.py`), lo que facilita su purga LFPDPPP (`backend/app/services/user_erasure.py`).

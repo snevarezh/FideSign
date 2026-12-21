@@ -22,6 +22,7 @@ services:
       - DATABASE_URL=${DATABASE_URL:-}
       - STORAGE_PROVIDER=${STORAGE_PROVIDER:-local}
       - GCS_BUCKET_NAME=${GCS_BUCKET_NAME:-}
+      - KYC_GCS_BUCKET_NAME=${KYC_GCS_BUCKET_NAME:-}
       - GOOGLE_APPLICATION_CREDENTIALS=/app/secrets/gcs-key.json
       - JWT_SECRET_KEY=${JWT_SECRET_KEY:-}
       - COOKIE_DOMAIN=${COOKIE_DOMAIN:-.fidesign.mx}

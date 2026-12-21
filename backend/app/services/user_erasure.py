@@ -9,7 +9,7 @@ from typing import Any
 from app.core.config import Settings
 from app.services.deletion_certificate import create_deletion_certificate
 from app.services.retention_catalog import RETENTION_CATEGORY_MAP
-from app.services.storage import get_storage_provider
+from app.services.storage import get_kyc_storage_provider, get_storage_provider
 
 
 async def assess_user_erasure_risk(
@@ -54,7 +54,7 @@ async def assess_user_erasure_risk(
                COALESCE(sw.document_expires_at, sw.completed_at, sw.created_at) AS anchor_dt,
                sw.document_expires_at,
                ws.signature_method,
-               (ws.signature_image_b64 IS NOT NULL) AS has_stroke,
+               (ws.signature_image_key IS NOT NULL OR ws.signature_image_b64 IS NOT NULL) AS has_stroke,
                (k.id IS NOT NULL AND k.purged_at IS NULL) AS has_kyc_images,
                k.id_type
         FROM workflow_signers ws
@@ -221,12 +221,13 @@ async def erase_user_and_generate_certificate(
         """,
         (u_tenant_id, u_tenant_id, u_email),
     )
+    kyc_storage = get_kyc_storage_provider(settings)
     destroyed_items: list[dict[str, Any]] = []
     for k_id, id_type, f_key, b_key, s_key, s_sha in await cur_kyc.fetchall():
         for obj_key in (f_key, b_key, s_key):
             if obj_key:
                 try:
-                    await storage.delete_pdf(obj_key)
+                    await kyc_storage.delete_pdf(obj_key)
                 except Exception:
                     pass
         await conn.execute(
@@ -250,13 +251,29 @@ async def erase_user_and_generate_certificate(
             }
         )
 
-    # 2. Suprimir trazos autógrafos y anonimizar PII en workflow_signers
+    # 2. Suprimir trazos autógrafos (en Storage y BD) y anonimizar PII en workflow_signers
+    cur_sig_keys = await conn.execute(
+        """
+        SELECT signature_image_key FROM workflow_signers
+        WHERE tenant_id = %s::uuid AND LOWER(signer_email) = LOWER(%s)
+          AND signature_image_key IS NOT NULL
+        """,
+        (u_tenant_id, u_email),
+    )
+    for (sig_obj_key,) in await cur_sig_keys.fetchall():
+        if sig_obj_key:
+            try:
+                await storage.delete_pdf(sig_obj_key)
+            except Exception:
+                pass
+
     anon_hash = hashlib.sha256(f"{target_user_id}:{u_email}".encode("utf-8")).hexdigest()[:12]
     anon_email = f"suprimido_{anon_hash}@arco.lfpdppp"
     cur_ws = await conn.execute(
         """
         UPDATE workflow_signers
         SET signature_image_b64 = NULL,
+            signature_image_key = NULL,
             signer_name = 'Titular Suprimido (LFPDPPP)',
             signer_email = %s,
             signer_phone = NULL

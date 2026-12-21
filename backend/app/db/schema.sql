@@ -585,3 +585,12 @@ CREATE TABLE IF NOT EXISTS technical_opinions (
 );
 CREATE INDEX IF NOT EXISTS idx_technical_opinions_uuid ON technical_opinions(verification_uuid, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_technical_opinions_status ON technical_opinions(status, created_at DESC);
+
+-- Homologación de contactos externos y migración de trazos de firma a Storage
+ALTER TABLE tenant_external_contacts ADD COLUMN IF NOT EXISTS rfc VARCHAR(20);
+ALTER TABLE tenant_external_contacts ADD COLUMN IF NOT EXISTS default_quality VARCHAR(120);
+ALTER TABLE tenant_external_contacts ADD COLUMN IF NOT EXISTS notes TEXT;
+ALTER TABLE tenant_external_contacts ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE workflow_signers ADD COLUMN IF NOT EXISTS signature_image_key TEXT;
+ALTER TABLE workflow_signers ADD COLUMN IF NOT EXISTS signature_image_sha256 VARCHAR(64);
