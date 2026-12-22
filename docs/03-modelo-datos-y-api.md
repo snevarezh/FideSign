@@ -261,3 +261,20 @@ Implementado en [approvals.py](file:///c:/Antigravity/Projects/FideSign/backend/
 
 - `POST /v1/admin/tenants/{tenant_id}/credits` ([admin.py](file:///c:/Antigravity/Projects/FideSign/backend/app/api/routes/admin.py)): Abona saldo prepago en MXN (`tenants.credit_balance_mxn`) y registra el movimiento en `tenant_credit_ledger` (solo `SUPERADMIN`).
 - **Control de acceso en endpoints operativos:** `POST /v1/documents/prepare`, `POST /v1/documents/finalize`, `POST /v1/documents/simple` (Firma Simple individual en `/sign`) ([documents.py](file:///c:/Antigravity/Projects/FideSign/backend/app/api/routes/documents.py)) y `POST /v1/verify/inspect` ([verify.py](file:///c:/Antigravity/Projects/FideSign/backend/app/api/routes/verify.py)) requieren sesión autenticada (`get_current_user`). La validación en `/verify` es ilimitada para usuarios registrados; únicamente `/v1/verify/{uuid}` (QR público) y `/v1/sign/{token}` / `/v1/approve/{token}` (enlaces únicos, con registro de `signer_ip` y `signer_user_agent`) permanecen públicos para terceros invitados.
+
+---
+
+## 7. Gestión de Organizaciones, RBAC, Contactos Externos y Bitácora Híbrida GCS
+
+- **Infraestructura de Storage en Google Cloud Storage (`US-EAST1`, [storage.py](file:///c:/Antigravity/Projects/FideSign/backend/app/services/storage.py)):**
+  - `fidesign_pro` (`GCS_BUCKET_NAME`): PDFs firmados, bóveda (`vault_files`) y trazos autógrafos (`tenants/{tenant_id}/signatures/...`, retirados de `workflow_signers.signature_image_b64`).
+  - `fidesign_kyc_vault` (`KYC_GCS_BUCKET_NAME`): Evidencias biométricas e identificaciones (`INE` / `LICENCIA` / `PASAPORTE` + `Selfie`).
+  - `fidesign_audit_logs` (`AUDIT_GCS_BUCKET_NAME`): Lotes diarios comprimidos `.jsonl.gz` encadenados por tenant (`tenants/{tenant_id}/audit/YYYY/MM/...`) y plataforma (`platform/admin-audit/...`).
+- **Tablas nuevas ([schema.sql](file:///c:/Antigravity/Projects/FideSign/backend/app/db/schema.sql)):** `tenant_external_contacts`, `security_audit_logs` (capa caliente 30 días), `audit_log_batches` (índice SHA-256) y `users.identity_verified` / `users.invited_by`.
+- **Endpoints Tenant ([tenant.py](file:///c:/Antigravity/Projects/FideSign/backend/app/api/routes/tenant.py)):**
+  - `GET /v1/tenant/organization-summary`: Ficha ejecutiva de la organización.
+  - `POST /v1/tenant/users`, `PATCH /v1/tenant/users/{id}/role`, `GET /v1/tenant/users/template.csv`, `POST /v1/tenant/users/bulk-import`: Gestión RBAC y carga masiva CSV.
+  - `GET/POST /v1/tenant/external-contacts`, `DELETE /v1/tenant/external-contacts/{id}`: Directorio aislado de firmantes externos.
+  - `GET /v1/tenant/audit-logs`, `GET /v1/tenant/audit-logs/export.csv`, `GET /v1/tenant/audit-batches`, `GET /v1/tenant/audit-batches/{id}/download`, `POST /v1/tenant/audit-batches/{id}/verify`, `POST /v1/tenant/audit-batches/archive-now`: Consulta, exportación y verificación SHA-256 autónoma.
+- **Endpoints SuperAdmin ([admin.py](file:///c:/Antigravity/Projects/FideSign/backend/app/api/routes/admin.py)):**
+  - `GET /v1/admin/tenants/preset-preview`, `POST /v1/admin/tenants`, `GET /v1/admin/tenants/{id}/summary`, `GET /v1/admin/users/template.csv`, `POST /v1/admin/users/bulk-import`, `GET /v1/admin/audit-logs`, `GET /v1/admin/audit-batches`, `POST /v1/admin/audit-batches/{id}/verify`, `POST /v1/admin/audit-batches/archive-now`.

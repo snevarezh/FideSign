@@ -44,9 +44,15 @@ export default function PrivacyPolicyPage() {
             </h2>
             <ul className="list-disc space-y-1.5 pl-5">
               <li>
-                <strong>Datos de acceso y cuenta:</strong> Correo electrónico y
-                nombre de perfil proporcionados mediante Google OAuth (OIDC) o
-                Magic Link para habilitar su panel de empresa.
+                <strong>Datos de acceso, cuenta y pre-registro empresarial:</strong>{" "}
+                Correo electrónico y nombre de perfil proporcionados mediante
+                Google OAuth (OIDC) o Magic Link. Cuando una organización cliente
+                da de alta colaboradores internos o contactos externos
+                (individualmente o mediante carga masiva CSV), dicha organización
+                actúa como <strong>Responsable</strong> de la licitud de esos
+                datos y FideSign como <strong>Encargado</strong> del tratamiento;
+                el perfil permanece como pendiente de verificación hasta que el
+                titular valida directamente su correo o firma.
               </li>
               <li>
                 <strong>Datos públicos del certificado (.cer):</strong> Nombre o
@@ -55,9 +61,13 @@ export default function PrivacyPolicyPage() {
                 integrar la firma PAdES.
               </li>
               <li>
-                <strong>Evidencia técnica de auditoría:</strong> Huellas
+                <strong>Evidencia técnica y bitácoras inmutables:</strong> Huellas
                 criptográficas SHA-256 de los documentos, marca temporal técnica,
-                dirección IP de la solicitud y cadena de eventos de firma.
+                dirección IP, navegador (<em>User-Agent</em>) y cadena de eventos
+                de firma. Los eventos críticos de seguridad y gobernanza se
+                conservan en <strong>bitácoras inmutables encadenadas por
+                SHA-256</strong> en almacenamiento cifrado para garantizar el
+                no-repudio.
               </li>
               <li>
                 <strong>Firma Electrónica Simple (en flujos que la habiliten):</strong>{" "}
@@ -71,9 +81,11 @@ export default function PrivacyPolicyPage() {
                 <strong>Datos Personales Sensibles y Verificación de Identidad (opcional / bajo solicitud):</strong>{" "}
                 Cuando el plan o documento lo requiera y previo consentimiento
                 expreso del titular, fotografía de identificación oficial vigente
-                (INE o Pasaporte), datos de lectura MRZ/CIC y captura facial en
-                vivo (selfie / prueba de vida) para reforzar la atribución de la
-                firma.
+                (INE, Licencia de conducir o Pasaporte) y captura facial en vivo
+                (<em>selfie</em>) para reforzar la atribución de la firma. Estas
+                imágenes y los trazos autógrafos se almacenan en repositorios
+                aislados con acceso público bloqueado y se purgan automáticamente
+                al cumplirse el plazo de retención configurado.
               </li>
             </ul>
           </section>
@@ -132,7 +144,7 @@ export default function PrivacyPolicyPage() {
 
           <section className="space-y-2">
             <h2 className="font-display text-lg font-bold text-[#0F172A]">
-              5. Derechos ARCO y Contacto
+              5. Derechos ARCO, Bloqueo Art. 26 LFPDPPP y Encargados de Infraestructura
             </h2>
             <p>
               Usted puede ejercer sus derechos de Acceso, Rectificación,
@@ -144,7 +156,23 @@ export default function PrivacyPolicyPage() {
               >
                 privacidad@fidesign.mx
               </a>
-              .
+              . Cuando existan documentos firmados dentro de su plazo legal de
+              retención vigente, FideSign aplicará el{" "}
+              <strong>bloqueo previsto en el Art. 26 de la LFPDPPP</strong>{" "}
+              impidiendo nuevos usos antes de ejecutar la supresión definitiva,
+              emitiendo el <strong>Acta de Destrucción PDF</strong>{" "}
+              correspondiente.
+            </p>
+            <p>
+              Para operar el servicio de forma segura (Art. 36 LFPDPPP), FideSign
+              utiliza proveedores de infraestructura tecnológica bajo acuerdos de
+              confidencialidad y seguridad: <strong>Google Cloud Storage</strong>{" "}
+              (región <code className="font-mono text-xs">US-EAST1</code> para
+              custodia cifrada y aislada de documentos, evidencias KYC y
+              bitácoras inmutables), <strong>Meta WhatsApp Cloud API</strong>{" "}
+              (cuando el solicitante habilita códigos OTP o notificaciones por
+              WhatsApp) y servicios de correo transaccional SMTP para envío de
+              invitaciones y enlaces de acceso.
             </p>
           </section>
 

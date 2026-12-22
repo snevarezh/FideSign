@@ -15,7 +15,7 @@ Este documento mapea los controles técnicos y operativos de **FideSign** contra
 | **PRI / AAT (IA Segura)** | Zero Data Retention (ZDR) en `fidesign-intake` | Parseo XML determinístico previo; no enviar expedientes reales al LLM cuando baste la plantilla vacía; OCR/VLM únicamente bajo política **ZDR**. | **LFPDPPP**, **GDPR**, SOC 2 |
 | **IAC (Control de Acceso)** | Multi-tenancy con RLS + Auth sin contraseñas | Aislamiento por `tenant_id` en Neon PostgreSQL (**RLS**); Magic Link + OIDC (Google / Entra ID), SAML 2.0 (Okta), TOTP y KYC con `e.firma`. | SOC 2, ISO 27001, SOX (controles de acceso) |
 | **NET (Seguridad de Red)** | Zero-Trust Origin Exposure | VPS Hetzner sin puertos HTTP/HTTPS abiertos (`80`/`443`/`3000`/`8000` cerrados); exposición exclusiva vía Cloudflare Tunnel (**QUIC**). | SOC 2, ISO 27001 |
-| **MON / LOG (Auditoría)** | Bitácora *Append-Only* y Evidencia Forense | Tablas `SIGNATURE_AUDITS`, `EVIDENCE_EVENTS` (hashes encadenados `prev_event_hash` → `event_hash`) y Expediente de Evidencias autosuficiente para pericial. | SOC 2, LFEA, NOM-151, SOX, **ISO 27037 / 27041**, CNPCF |
+| **MON / LOG (Auditoría)** | Bitácora *Append-Only*, Híbrida WORM y Evidencia Forense | Tablas `SIGNATURE_AUDITS`, `EVIDENCE_EVENTS`, `SECURITY_AUDIT_LOGS` (capa caliente 30d) → `AUDIT_LOG_BATCHES` en bucket GCS dedicado `fidesign_audit_logs` (`.jsonl.gz` encadenados por `tenant_id` con verificación `SHA-256`) y `DELETION_CERTIFICATES` PDF. | SOC 2, LFEA, NOM-151, SOX, **ISO 27037 / 27041**, CNPCF |
 
 ---
 
@@ -35,3 +35,11 @@ Este documento mapea los controles técnicos y operativos de **FideSign** contra
 | **Retener más tiempo del necesario (Sobre-retención)** | • Violación a los principios de **finalidad y proporcionalidad (LFPDPPP)**.<br>• Mayor superficie de exposición en caso de incidente con datos sensibles (INE / biometría facial).<br>• Sanciones administrativas por conservar datos cuya finalidad ya concluyó. | • Purga automática programada por `retention_days` y `kyc_retention_days` (conservando solo hashes SHA-256 y bitácora mínima).<br>• Borrado criptográfico en `fidesign-vault`. |
 | **Retener menos tiempo del necesario (Sub-retención)** | • Pérdida de evidencia documental o de identidad antes de que prescriban acciones legales (ej. **1–2 años** laboral, **3 años** pagaré Art. 165 LGTOC, **5–10 años** contratos civiles/mercantiles).<br>• Indefensión en juicio si el cliente no descargó el paquete pericial antes de la purga. | • Advertencia explícita al configurar retención corta (`0` o `30` días).<br>• Descarga inmediata del PDF firmado + correo adjunto al completar.<br>• Opción de archivo en `fidesign-vault` con retención extendida. |
 | **Repositorio propio del Cliente (`CLIENT_OWN_REPO`)** | • Riesgo de desalineación de responsabilidades si el cliente asume que FideSign mantiene un respaldo tras pedir borrado inmediato. | • Modo **Efímero (0 días)** forzado automáticamente (`retention_days = 0`, `kyc_retention_days = 0`) con delegación explícita en Aviso de Privacidad y Términos de Uso. |
+
+---
+
+## 4. Aislamiento de Buckets GCS, RBAC y Bloqueo Art. 26 LFPDPPP
+
+- **Separación física en GCS (`US-EAST1`):** `fidesign_pro` (PDFs y trazos autógrafos), `fidesign_kyc_vault` (INE/Licencia/Pasaporte + Selfie con acceso público bloqueado) y `fidesign_audit_logs` (bitácoras inmutables `.jsonl.gz` por tenant).
+- **Pre-registro y verificación de identidad:** El alta individual o masiva (CSV) deja `users.identity_verified = FALSE` hasta que el titular valida su correo por Magic Link / Google OAuth o firma criptográficamente; la empresa cliente actúa como Responsable del pre-registro.
+- **Bloqueo Art. 26 LFPDPPP:** Antes de suprimir datos de titulares vinculados a documentos vigentes, se aplica bloqueo preventivo para no destruir evidencia exigible y, al concluir la vigencia, se emite un Acta de Destrucción PDF con `certificate_sha256`.
