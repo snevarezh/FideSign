@@ -227,6 +227,7 @@ Implementado en [workflows.py](file:///c:/Antigravity/Projects/FideSign/backend/
 - `GET /v1/workflows`: Lista los flujos del tenant autenticado con el estado actualizado de cada participante.
 - `GET /v1/workflows/{workflow_id}/pdf`: Descarga el PDF en su estado actual (con las firmas incrementales acumuladas).
 - `POST /v1/workflows/{workflow_id}/cancel`: Cancela una solicitud en estado `PENDING` o `IN_PROGRESS`, invalidando los enlaces de firmantes pendientes y notificándoles por correo. Asimismo, en grupos `ANY_ONE`, los firmantes omitidos (`SKIPPED`) reciben aviso por correo.
+- `POST /v1/workflows/{workflow_id}/signers/{signer_id}/resend` y `GET /v1/workflows/{workflow_id}/signers/{signer_id}/link`: Reenvía la invitación por correo (o pre-aviso `WAITING`) desencriptando `token_enc` sin invalidar firmas previas y registra `WORKFLOW_INVITATION_RESENT` en auditoría, o devuelve la liga única para copiarla manualmente.
 - `GET /v1/notifications` y `POST /v1/notifications/read`: Centro de notificaciones dentro de la aplicación ([notifications.py](file:///c:/Antigravity/Projects/FideSign/backend/app/api/routes/notifications.py)) para eventos de firma completada, rechazada o ajuste de nombre (`SIGNER_NAME_ADJUSTED`).
 - `GET /v1/notifications/preferences` y `PUT /v1/notifications/preferences`: Preferencias de notificación por usuario (silenciar canales externos dejando solo notificaciones in-app, checkboxes de correo y aviso por WhatsApp/SMS únicamente al concluir la firma).
 

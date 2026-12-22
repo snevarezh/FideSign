@@ -1231,6 +1231,36 @@ export async function cancelWorkflow(workflowId: string): Promise<WorkflowItem> 
   return response.json() as Promise<WorkflowItem>;
 }
 
+export async function resendWorkflowSignerInvitation(
+  workflowId: string,
+  signerId: string
+): Promise<{ sent: boolean; signer_email: string; sign_url: string }> {
+  const response = await fetch(
+    `${API_BASE_URL}/v1/workflows/${encodeURIComponent(workflowId)}/signers/${encodeURIComponent(signerId)}/resend`,
+    { method: "POST", credentials: "include" }
+  );
+  if (!response.ok) {
+    const err = (await response.json().catch(() => null)) as { detail?: string } | null;
+    throw new Error(err?.detail || "No se pudo reenviar la invitación.");
+  }
+  return response.json();
+}
+
+export async function getWorkflowSignerLink(
+  workflowId: string,
+  signerId: string
+): Promise<{ signer_id: string; signer_email: string; sign_url: string }> {
+  const response = await fetch(
+    `${API_BASE_URL}/v1/workflows/${encodeURIComponent(workflowId)}/signers/${encodeURIComponent(signerId)}/link`,
+    { credentials: "include", cache: "no-store" }
+  );
+  if (!response.ok) {
+    const err = (await response.json().catch(() => null)) as { detail?: string } | null;
+    throw new Error(err?.detail || "No se pudo obtener la liga de firma.");
+  }
+  return response.json();
+}
+
 export async function getSignContext(rawToken: string): Promise<WorkflowSignContextResponse> {
   const response = await fetch(`${API_BASE_URL}/v1/sign/${encodeURIComponent(rawToken)}`, {
     cache: "no-store",

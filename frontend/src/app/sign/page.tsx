@@ -13,9 +13,11 @@ import {
   createWorkflow,
   getCurrentSession,
   getWorkflowPdfUrl,
+  getWorkflowSignerLink,
   HealthStatus,
   listVaultFolders,
   listWorkflows,
+  resendWorkflowSignerInvitation,
   signDocumentSimple,
   UserSession,
   VaultFolderItem,
@@ -731,13 +733,51 @@ export default function SignDocumentsPage() {
                                   </span>{" "}
                                   <span className="text-[#64748B]">({s.signer_email})</span>
                                 </div>
-                                <div className="flex items-center gap-2">
+                                <div className="flex flex-wrap items-center gap-2">
                                   <span className="text-[11px] text-[#475569]">
                                     {s.signature_method === "EFIRMA_SAT" ? "e.firma" : "Firma Simple"}
                                   </span>
                                   <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${sb.cls}`}>
                                     {sb.label}
                                   </span>
+                                  {(wf.status === "PENDING" || wf.status === "IN_PROGRESS") &&
+                                    (s.status === "PENDING" || s.status === "WAITING") && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            try {
+                                              await resendWorkflowSignerInvitation(wf.id, s.id);
+                                              window.alert(`Invitación reenviada a ${s.signer_email}`);
+                                            } catch (err: unknown) {
+                                              window.alert(
+                                                err instanceof Error ? err.message : "No se pudo reenviar."
+                                              );
+                                            }
+                                          }}
+                                          className="rounded-[8px] border border-[#0284C7] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#0284C7] hover:bg-[#E0F2FE]/50"
+                                        >
+                                          Reenviar correo
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            try {
+                                              const res = await getWorkflowSignerLink(wf.id, s.id);
+                                              await navigator.clipboard.writeText(res.sign_url);
+                                              window.alert(`Liga copiada para ${s.signer_email}`);
+                                            } catch (err: unknown) {
+                                              window.alert(
+                                                err instanceof Error ? err.message : "No se pudo copiar."
+                                              );
+                                            }
+                                          }}
+                                          className="rounded-[8px] border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                                        >
+                                          Copiar liga
+                                        </button>
+                                      </>
+                                    )}
                                 </div>
                               </div>
                             );

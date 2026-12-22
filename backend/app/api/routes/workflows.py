@@ -37,6 +37,7 @@ from app.schemas.workflows import (
     WorkflowSignerItem,
 )
 from app.services.auth import AuthenticatedActor, get_current_user, hash_secret
+from app.services.audit_logs import record_security_event
 from app.services.email import get_email_provider
 from app.services.notifications import create_in_app_notification, notify_creator_event
 from app.services.otp_delivery import mask_phone, send_mobile_otp
@@ -963,6 +964,145 @@ async def cancel_workflow(
         wf_item = await _load_workflow_item(conn, workflow_id, actor.tenant_id)
     assert wf_item is not None
     return wf_item
+
+
+@router.post("/v1/workflows/{workflow_id}/signers/{signer_id}/resend")
+async def resend_workflow_signer_invitation(
+    workflow_id: str,
+    signer_id: str,
+    actor: AuthenticatedActor = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """Reenvía la invitación por correo a un firmante pendiente (o en espera) sin invalidar firmas previas."""
+    require_feature(actor.plan, actor.role, "multi_signer", "Flujo Multi-Firmante")
+    require_role(can_request_signatures(actor.role, actor.is_superadmin), "solicitar firmas")
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT sw.status, sw.title, sw.message,
+                   ws.signer_name, ws.signer_email, ws.signature_method,
+                   ws.status, ws.step_order, ws.token_enc, ws.invite_to_register
+            FROM signing_workflows sw
+            JOIN workflow_signers ws ON ws.workflow_id = sw.id
+            WHERE sw.id = %s::uuid AND sw.tenant_id = %s::uuid AND ws.id = %s::uuid
+            LIMIT 1
+            """,
+            (workflow_id, actor.tenant_id, signer_id),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Firmante o solicitud no encontrada.")
+
+        wf_status, wf_title, wf_msg, s_name, s_email, s_method, s_status, step_order, token_enc, invite_reg = row
+        if wf_status not in ("PENDING", "IN_PROGRESS"):
+            raise HTTPException(status_code=409, detail=f"La solicitud está en estado {wf_status}.")
+        if s_status not in ("PENDING", "WAITING"):
+            raise HTTPException(status_code=409, detail=f"El firmante ya se encuentra en estado {s_status}.")
+
+        raw_token = _decrypt_raw_token(token_enc, settings)
+        if not raw_token:
+            raw_token = secrets.token_urlsafe(32)
+            await conn.execute(
+                "UPDATE workflow_signers SET token_hash = %s, token_enc = %s WHERE id = %s::uuid",
+                (hash_secret(raw_token), _encrypt_raw_token(raw_token, settings), signer_id),
+            )
+
+        if s_status == "PENDING":
+            await _send_signer_invitation(
+                to_email=s_email,
+                signer_name=s_name,
+                title=wf_title,
+                raw_token=raw_token,
+                signature_method=(s_method or "EFIRMA_SAT").upper(),
+                settings=settings,
+                message=wf_msg,
+                invite_to_register=bool(invite_reg),
+            )
+        else:
+            await _send_signer_waiting_notice(
+                to_email=s_email,
+                signer_name=s_name,
+                title=wf_title,
+                step_order=int(step_order or 1),
+                raw_token=raw_token,
+                settings=settings,
+                message=wf_msg,
+            )
+
+        await record_security_event(
+            conn,
+            action="WORKFLOW_INVITATION_RESENT",
+            scope="TENANT",
+            tenant_id=actor.tenant_id,
+            actor_user_id=actor.user_id,
+            actor_email=actor.email,
+            actor_role=actor.role,
+            target_type="workflow_signer",
+            target_id=signer_id,
+            metadata={"workflow_id": workflow_id, "signer_email": s_email, "signer_status": s_status},
+        )
+        await conn.commit()
+
+    sign_url = f"{settings.frontend_base_url.rstrip('/')}/sign/{raw_token}"
+    return {
+        "sent": True,
+        "workflow_id": workflow_id,
+        "signer_id": signer_id,
+        "signer_email": s_email,
+        "status": s_status,
+        "sign_url": sign_url,
+    }
+
+
+@router.get("/v1/workflows/{workflow_id}/signers/{signer_id}/link")
+async def get_workflow_signer_link(
+    workflow_id: str,
+    signer_id: str,
+    actor: AuthenticatedActor = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """Devuelve la liga única de firma de un firmante pendiente para copiarla manualmente."""
+    require_feature(actor.plan, actor.role, "multi_signer", "Flujo Multi-Firmante")
+    require_role(can_request_signatures(actor.role, actor.is_superadmin), "solicitar firmas")
+    pool = get_db_pool()
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible.")
+
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT sw.status, ws.status, ws.signer_email, ws.token_enc
+            FROM signing_workflows sw
+            JOIN workflow_signers ws ON ws.workflow_id = sw.id
+            WHERE sw.id = %s::uuid AND sw.tenant_id = %s::uuid AND ws.id = %s::uuid
+            LIMIT 1
+            """,
+            (workflow_id, actor.tenant_id, signer_id),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Firmante o solicitud no encontrada.")
+        wf_status, s_status, s_email, token_enc = row
+        if wf_status not in ("PENDING", "IN_PROGRESS") or s_status not in ("PENDING", "WAITING"):
+            raise HTTPException(status_code=409, detail="El enlace ya no está activo.")
+        raw_token = _decrypt_raw_token(token_enc, settings)
+        if not raw_token:
+            raw_token = secrets.token_urlsafe(32)
+            await conn.execute(
+                "UPDATE workflow_signers SET token_hash = %s, token_enc = %s WHERE id = %s::uuid",
+                (hash_secret(raw_token), _encrypt_raw_token(raw_token, settings), signer_id),
+            )
+            await conn.commit()
+
+    return {
+        "signer_id": signer_id,
+        "signer_email": s_email,
+        "sign_url": f"{settings.frontend_base_url.rstrip('/')}/sign/{raw_token}",
+    }
 
 
 async def _get_signer_context_by_token(conn, raw_token: str) -> dict:

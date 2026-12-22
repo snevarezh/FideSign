@@ -9,9 +9,11 @@ import {
   createWorkflow,
   getCurrentSession,
   getWorkflowPdfUrl,
+  getWorkflowSignerLink,
   HealthStatus,
   listVaultFolders,
   listWorkflows,
+  resendWorkflowSignerInvitation,
   SignerBoxSpec,
   UserSession,
   VaultFolderItem,
@@ -1292,6 +1294,44 @@ export default function WorkflowsPage() {
                                 · IP {s.signer_ip}
                               </span>
                             )}
+                            {(wf.status === "PENDING" || wf.status === "IN_PROGRESS") &&
+                              (s.status === "PENDING" || s.status === "WAITING") && (
+                                <div className="flex items-center gap-1.5 pl-1">
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      try {
+                                        await resendWorkflowSignerInvitation(wf.id, s.id);
+                                        window.alert(`Invitación reenviada a ${s.signer_email}`);
+                                      } catch (err: unknown) {
+                                        window.alert(
+                                          err instanceof Error ? err.message : "No se pudo reenviar."
+                                        );
+                                      }
+                                    }}
+                                    className="rounded border border-[#0284C7] bg-white px-2 py-0.5 text-[10px] font-semibold text-[#0284C7] hover:bg-[#E0F2FE]/50"
+                                  >
+                                    Reenviar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      try {
+                                        const res = await getWorkflowSignerLink(wf.id, s.id);
+                                        await navigator.clipboard.writeText(res.sign_url);
+                                        window.alert(`Liga copiada para ${s.signer_email}`);
+                                      } catch (err: unknown) {
+                                        window.alert(
+                                          err instanceof Error ? err.message : "No se pudo copiar."
+                                        );
+                                      }
+                                    }}
+                                    className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-700 hover:bg-slate-100"
+                                  >
+                                    Copiar liga
+                                  </button>
+                                </div>
+                              )}
                           </div>
                         );
                       })}
