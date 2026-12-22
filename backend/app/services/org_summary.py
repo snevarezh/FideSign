@@ -243,8 +243,8 @@ async def get_organization_summary(conn: Any, *, tenant_id: str) -> dict[str, An
     cur_docs = await conn.execute(
         """
         SELECT
-            COUNT(*) FILTER (WHERE status = 'SIGNED' AND trashed_at IS NULL AND purged_at IS NULL) AS single_signed,
-            COUNT(*) FILTER (WHERE trashed_at IS NOT NULL AND purged_at IS NULL) AS in_trash
+            COUNT(*) FILTER (WHERE status = 'SIGNED' AND deleted_at IS NULL AND purged_at IS NULL) AS single_signed,
+            COUNT(*) FILTER (WHERE deleted_at IS NOT NULL AND purged_at IS NULL) AS in_trash
         FROM documents
         WHERE tenant_id = %s::uuid
         """,
